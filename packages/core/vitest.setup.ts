@@ -12,5 +12,15 @@
  * tests of the lookup itself reset it (`resetPortCacheForTesting`).
  */
 import { setPortResolverForTesting } from './src/runtime/get-port-lazy.js';
+import { toTestRunIds } from './src/test-support/run-ids.js';
 
 setPortResolverForTesting(async () => undefined);
+
+/**
+ * The runtime tests name runs with fixed strings, which the native core
+ * refuses as run IDs: `vitest.config.ts` passes each through this to get a
+ * ULID run ID (see `src/test-support/run-ids.ts`).
+ */
+(
+  globalThis as { __workflowTestRunIds?: typeof toTestRunIds }
+).__workflowTestRunIds = toTestRunIds;

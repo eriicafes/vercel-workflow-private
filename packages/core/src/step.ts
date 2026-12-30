@@ -23,7 +23,7 @@ import { lockLeaseLost } from './workflow/lock-lease.js';
  * {@link serializeInstanceAtCallSite}). An instance passed in several
  * positions keeps one stand-in, so it still revives as one shared object.
  */
-function serializeArgsAtCallSite<Args extends Serializable[]>(
+export function serializeArgsAtCallSite<Args extends Serializable[]>(
   args: Args
 ): Args {
   let reduced: Map<unknown, unknown> | undefined;
@@ -403,107 +403,115 @@ export function createUseStep(ctx: WorkflowOrchestratorContext) {
       return promise;
     };
 
-    // Ensure the "name" property matches the original step function name
-    // Extract function name from stepName (format: "step//filepath//functionName")
-    const functionName = stepName.split('//').pop();
-    Object.defineProperty(stepFunction, 'name', {
-      value: functionName,
-    });
+    decorateStepFunction(stepFunction, stepName, closureVarsFn);
+    return stepFunction;
+  };
+}
 
-    // Add the step function identifier to the step function for serialization
-    Object.defineProperty(stepFunction, 'stepId', {
-      value: stepName,
+/**
+ * Gives a function workflow code calls a step through what the step
+ * function reducer serializes it by: its name, its `stepId`, its closure
+ * variables, and a `bind` that keeps them.
+ */
+export function decorateStepFunction(
+  stepFunction: (...args: any[]) => unknown,
+  stepName: string,
+  closureVarsFn?: () => Record<string, Serializable>
+): void {
+  // Ensure the "name" property matches the original step function name
+  // Extract function name from stepName (format: "step//filepath//functionName")
+  const functionName = stepName.split('//').pop();
+  Object.defineProperty(stepFunction, 'name', {
+    value: functionName,
+  });
+
+  // Add the step function identifier to the step function for serialization
+  Object.defineProperty(stepFunction, 'stepId', {
+    value: stepName,
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
+
+  // Store the closure variables function for serialization. Mark it so the
+  // step-function reducer can tell a function that came through `useStep`
+  // apart from one workflow code assigned over the property afterwards:
+  // the reducer has to invoke whatever is there, and only the latter is
+  // worth reporting. See `markUseStepClosureFn` for the limits of what
+  // this proves.
+  if (closureVarsFn) {
+    markUseStepClosureFn(closureVarsFn);
+    Object.defineProperty(stepFunction, '__closureVarsFn', {
+      value: closureVarsFn,
       writable: false,
       enumerable: false,
       configurable: false,
     });
+  }
 
-    // Store the closure variables function for serialization. Mark it so the
-    // step-function reducer can tell a function that came through `useStep`
-    // apart from one workflow code assigned over the property afterwards:
-    // the reducer has to invoke whatever is there, and only the latter is
-    // worth reporting. See `markUseStepClosureFn` for the limits of what
-    // this proves.
-    if (closureVarsFn) {
-      markUseStepClosureFn(closureVarsFn);
-      Object.defineProperty(stepFunction, '__closureVarsFn', {
-        value: closureVarsFn,
+  // Override `.bind` so the bound function preserves the step proxy
+  // metadata that `getStepFunctionReducer` relies on for serialization.
+  // Without this override, `Function.prototype.bind` would return a new
+  // function that doesn't inherit `stepId`, `__closureVarsFn`, or any
+  // other own properties of the original proxy, so the StepFunction
+  // reducer would refuse to serialize it (it'd look like a plain
+  // function), and a `useStep(...).bind(this)` proxy that flowed
+  // through workflow serialization would silently break.
+  //
+  // The override stashes three pieces of state on the bound function so
+  // the round trip is faithful:
+  //   - `stepId`: already set on the original proxy.
+  //   - `__closureVarsFn`: only when the original proxy had one.
+  //   - `__boundThis`: the receiver passed to `.bind(thisArg, …)`.
+  //                            Always set (even when `thisArg` is
+  //                            `null`/`undefined`) so the reducer can
+  //                            distinguish "was bound" from "wasn't".
+  //   - `__boundArgs`: only when the user supplied prefilled
+  //                            arguments (`.bind(thisArg, x, y)`). The
+  //                            SWC plugin only ever emits `.bind(this)`
+  //                            today, so this is rare in practice; we
+  //                            still capture it so the partial args
+  //                            survive serialization rather than
+  //                            silently disappearing on the step side.
+  Object.defineProperty(stepFunction, 'bind', {
+    value: function (
+      this: typeof stepFunction,
+      thisArg: unknown,
+      ...partialArgs: unknown[]
+    ) {
+      const bound = Function.prototype.bind.call(this, thisArg, ...partialArgs);
+      Object.defineProperty(bound, 'stepId', {
+        value: stepName,
         writable: false,
         enumerable: false,
         configurable: false,
       });
-    }
-
-    // Override `.bind` so the bound function preserves the step proxy
-    // metadata that `getStepFunctionReducer` relies on for serialization.
-    // Without this override, `Function.prototype.bind` would return a new
-    // function that doesn't inherit `stepId`, `__closureVarsFn`, or any
-    // other own properties of the original proxy, so the StepFunction
-    // reducer would refuse to serialize it (it'd look like a plain
-    // function), and a `useStep(...).bind(this)` proxy that flowed
-    // through workflow serialization would silently break.
-    //
-    // The override stashes three pieces of state on the bound function so
-    // the round trip is faithful:
-    //   - `stepId`: already set on the original proxy.
-    //   - `__closureVarsFn`: only when the original proxy had one.
-    //   - `__boundThis`: the receiver passed to `.bind(thisArg, …)`.
-    //                            Always set (even when `thisArg` is
-    //                            `null`/`undefined`) so the reducer can
-    //                            distinguish "was bound" from "wasn't".
-    //   - `__boundArgs`: only when the user supplied prefilled
-    //                            arguments (`.bind(thisArg, x, y)`). The
-    //                            SWC plugin only ever emits `.bind(this)`
-    //                            today, so this is rare in practice; we
-    //                            still capture it so the partial args
-    //                            survive serialization rather than
-    //                            silently disappearing on the step side.
-    Object.defineProperty(stepFunction, 'bind', {
-      value: function (
-        this: typeof stepFunction,
-        thisArg: unknown,
-        ...partialArgs: unknown[]
-      ) {
-        const bound = Function.prototype.bind.call(
-          this,
-          thisArg,
-          ...partialArgs
-        );
-        Object.defineProperty(bound, 'stepId', {
-          value: stepName,
+      if (closureVarsFn) {
+        Object.defineProperty(bound, '__closureVarsFn', {
+          value: closureVarsFn,
           writable: false,
           enumerable: false,
           configurable: false,
         });
-        if (closureVarsFn) {
-          Object.defineProperty(bound, '__closureVarsFn', {
-            value: closureVarsFn,
-            writable: false,
-            enumerable: false,
-            configurable: false,
-          });
-        }
-        Object.defineProperty(bound, '__boundThis', {
-          value: thisArg,
+      }
+      Object.defineProperty(bound, '__boundThis', {
+        value: thisArg,
+        writable: false,
+        enumerable: false,
+        configurable: false,
+      });
+      if (partialArgs.length > 0) {
+        Object.defineProperty(bound, '__boundArgs', {
+          value: partialArgs,
           writable: false,
           enumerable: false,
           configurable: false,
         });
-        if (partialArgs.length > 0) {
-          Object.defineProperty(bound, '__boundArgs', {
-            value: partialArgs,
-            writable: false,
-            enumerable: false,
-            configurable: false,
-          });
-        }
-        return bound;
-      },
-      writable: false,
-      enumerable: false,
-      configurable: false,
-    });
-
-    return stepFunction;
-  };
+      }
+      return bound;
+    },
+    writable: false,
+    enumerable: false,
+    configurable: false,
+  });
 }

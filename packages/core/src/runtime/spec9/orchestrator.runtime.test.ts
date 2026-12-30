@@ -30,7 +30,6 @@ import {
   MAX_IN_BAND_CREATION_BATCH_EVENTS,
   STEP_DISPATCH_QUEUE_BATCH_SIZE,
 } from '../constants.js';
-import { ReplayBudget } from '../replay-budget.js';
 import { setWorld } from '../world.js';
 import { exceededMaxRetriesMessage } from './step-executor.js';
 import {
@@ -1438,15 +1437,13 @@ describe.each([
        }${transform('workflow')}`;
       const { world, start } = await setup(code, [], {
         rotateHandoff: (held) => held.messageId === start.messageId,
+        // The replay budget runs out while the sleep's creation is written, so
+        // the delivery hands its message off before it suspends.
+        async beforeCreate(data) {
+          if (data.eventType === 'wait_created') clockOffsetMs = 30 * 60_000;
+        },
       });
-      // The replay budget runs out right after the pass that created the
-      // sleep, so the delivery hands its message off before it suspends.
-      let exhaustAfterWait = true;
-      const exhausted = vi
-        .spyOn(ReplayBudget.prototype, 'isExhausted')
-        .mockImplementation(
-          () => exhaustAfterWait && eventsOf(world, 'wait_created').length > 0
-        );
+      const clock = mockClock();
       const timerCount = () =>
         world.held.filter(
           (held) =>
@@ -1455,7 +1452,6 @@ describe.each([
         ).length;
       try {
         expect(await world.deliver(start)).toEqual({ timeoutSeconds: 0 });
-        exhaustAfterWait = false;
         expect(world.rotations).toBe(1);
         expect(timerCount()).toBe(1);
         const rotated = world.held.find(
@@ -1467,7 +1463,7 @@ describe.each([
         expect(eventsOf(world, 'wait_completed')).toHaveLength(0);
         expect(timerCount()).toBeGreaterThan(0);
       } finally {
-        exhausted.mockRestore();
+        clock.mockRestore();
       }
     }
   );

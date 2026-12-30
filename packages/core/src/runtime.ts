@@ -22,6 +22,7 @@ import {
   resolveQueueNamespace,
   SPEC_VERSION_SINGLE_ORCHESTRATOR,
   WORKFLOW_FLOW_ROUTE,
+  type WorkflowInvokePayload,
   WorkflowInvokePayloadSchema,
   type WorkflowRun,
   type World,
@@ -29,10 +30,14 @@ import {
 import { isRetryableWorldError } from './classify-error.js';
 import { describeError } from './describe-error.js';
 import { type Logger, runtimeLogger } from './logger.js';
+import { isNativeCoreEnabled, runNativeDelivery } from './native/delivery.js';
 import { afterRunFailed } from './runtime/after-terminal-write.js';
 import { getComputeInstanceId } from './runtime/compute-instance.js';
 import { getMaxQueueDeliveries } from './runtime/constants.js';
-import type { Orchestrator } from './runtime/delivery.js';
+import {
+  type Orchestrator,
+  resolveWorkflowCodeForRun,
+} from './runtime/delivery.js';
 import {
   getQueueOverhead,
   handleHealthCheckMessage,
@@ -62,7 +67,6 @@ import {
   UNKEYED_WAKE_MISSING_RUN_DELIVERIES,
 } from './runtime/run-spec-routing.js';
 import { spec8Orchestrator } from './runtime/spec8/delivery.js';
-
 import { getWorld } from './runtime/world.js';
 
 import { dehydrateRunError, type PayloadKey } from './serialization.js';
@@ -237,6 +241,41 @@ function refuseCrossEnvironmentDelivery({
 }
 
 /**
+ * The workflow code a native delivery of a run's message runs: the
+ * deployment's, or a dynamic run's stored source, resolved as the
+ * JavaScript orchestrator resolves it (`resolveWorkflowCodeForRun`). Throws
+ * when a dynamic run's source can't be had.
+ */
+async function nativeWorkflowCode(
+  world: World,
+  message: WorkflowInvokePayload,
+  workflowName: string,
+  staticCode: string
+): Promise<{ code: string; dynamic: boolean }> {
+  if (message.stepId !== undefined || !workflowName.startsWith(DYNAMIC_PREFIX))
+    return { code: staticCode, dynamic: false };
+  const run: WorkflowRun = message.runInput
+    ? ({
+        runId: message.runId,
+        workflowName,
+        executionContext: message.runInput.executionContext,
+        dynamicWorkflowCode: message.runInput.dynamicWorkflowCode,
+      } as unknown as WorkflowRun)
+    : await world.runs.get(message.runId, { resolveData: 'all' });
+  const resolved = await resolveWorkflowCodeForRun(
+    staticCode,
+    run,
+    memoizeEncryptionKey(world, run.runId),
+    world,
+    async () => {}
+  );
+  return { code: resolved.code, dynamic: !!resolved.dynamicWorkflow };
+}
+
+/** The workflow name prefix of dynamic runs (`dynamicWorkflowName`). */
+const DYNAMIC_PREFIX = 'workflow//dynamic/';
+
+/**
  * Log when a `start()`-enqueued message pinned to one deployment is delivered
  * to a different one.
  *
@@ -352,6 +391,25 @@ export function workflowEntrypoint(
         // when the message turns out to carry resume timing; taking it
         // unconditionally keeps it honest for the deliveries that do.
         const handlerEnteredAtMs = Date.now();
+        // The native core decides the delivery, orchestrator, step, lock
+        // tick or health check alike (see ./native/delivery.ts), unless
+        // WORKFLOW_NATIVE=0.
+        // A run's message keeps the trace context and spans below, and a run
+        // older than spec 9 keeps the spec 8 orchestrator.
+        const native = isNativeCoreEnabled();
+        const nativeHealthCheck = native && parseHealthCheckPayload(message_);
+        if (nativeHealthCheck) {
+          return runNativeDelivery(
+            await getWorld(),
+            workflowCode,
+            nativeHealthCheck,
+            metadata,
+            undefined,
+            undefined,
+            false,
+            { loadAsset: options?.loadAsset }
+          );
+        }
         // A lock tick (`WorldCapabilities.lockTicks`) travels on its own
         // reserved queue inside the workflow topics. It is no run's
         // message: run it before anything below reads one.
@@ -362,6 +420,18 @@ export function workflowEntrypoint(
               messageId: metadata.messageId,
             });
             return;
+          }
+          if (native) {
+            return runNativeDelivery(
+              await getWorld(),
+              workflowCode,
+              tick.data,
+              metadata,
+              undefined,
+              undefined,
+              false,
+              { loadAsset: options?.loadAsset }
+            );
           }
           // The re-arm and the wakes go to this route's own namespace,
           // resolved at build time, not to what this process's env says.
@@ -512,6 +582,10 @@ export function workflowEntrypoint(
           );
           return;
         }
+        // The native core drives runs of spec 9 and later on either
+        // engine; earlier runs keep the JavaScript orchestrator.
+        const nativeRun =
+          native && runSpec.specVersion >= SPEC_VERSION_SINGLE_ORCHESTRATOR;
         let orchestrator: Orchestrator;
         try {
           orchestrator = await orchestratorForSpecVersion(runSpec.specVersion);
@@ -543,7 +617,9 @@ export function workflowEntrypoint(
           throw err;
         }
 
+        // The core keeps the delivery ceiling itself.
         if (
+          !nativeRun &&
           metadata.attempt > maxQueueDeliveries &&
           orchestrator.countsTowardMaxDeliveries(message)
         ) {
@@ -754,6 +830,34 @@ export function workflowEntrypoint(
                       ? Attribute.WorkflowDeliveryCount(metadata.deliveryCount)
                       : {}),
                   });
+                  if (nativeRun) {
+                    // A dynamic run's workflow is its stored source, which
+                    // the core runs as the deployment's own. A run whose
+                    // source can't be had goes to the JavaScript
+                    // orchestrator, which records why.
+                    const code = await nativeWorkflowCode(
+                      world,
+                      message,
+                      workflowName,
+                      workflowCode
+                    ).catch(() => undefined);
+                    if (code !== undefined) {
+                      return runNativeDelivery(
+                        world,
+                        code.code,
+                        message,
+                        metadata,
+                        activity,
+                        span,
+                        code.dynamic,
+                        {
+                          quickjsBaseline: options?.quickjsBaseline,
+                          loadAsset: options?.loadAsset,
+                        },
+                        runSpec.run
+                      );
+                    }
+                  }
                   return orchestrator.runDelivery({
                     message,
                     metadata,

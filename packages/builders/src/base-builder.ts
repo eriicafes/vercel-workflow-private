@@ -641,7 +641,7 @@ export abstract class BaseBuilder {
 
   /**
    * A run can select QuickJS even when the build defaults to Node. Always
-   * ship the engine in production, but only prebuild the heap on opt-in.
+   * ship the engine in production, with the native core, but only prebuild the heap on opt-in.
    */
   protected async createFlowAssets(
     workflowVMCode: string,
@@ -662,6 +662,10 @@ export abstract class BaseBuilder {
     const header = this.shouldPrebuildQuickJSBaseline()
       ? await this.prebuildQuickJSBaseline(workflowVMCode, files)
       : undefined;
+    const { NATIVE_CORE_ASSET, readNativeCoreAsset } = await import(
+      '@workflow/core/runtime/workflow-native-asset'
+    );
+    files[NATIVE_CORE_ASSET] = await readNativeCoreAsset();
     const declarations: string[] = [];
     if (header)
       declarations.push(

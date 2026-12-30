@@ -32,7 +32,6 @@ import {
   runResult,
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
-import { ReplayBudget } from '../replay-budget.js';
 import { getWorld, setWorld } from '../world.js';
 import {
   __resetConsumedPositionsForTests,
@@ -286,26 +285,28 @@ describe('spec 9 QuickJS consumed position', () => {
   });
 
   it('does not record consumed position on a budget-exhausted requeue exit', async () => {
+    // The replay budget runs out while the hook's creation is written, so the
+    // delivery hands its message off instead of suspending cleanly.
+    const realNow = Date.now.bind(Date);
+    let offsetMs = 0;
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => realNow() + offsetMs);
     const { world, runId, start } = await setupOrchestratorRun(
       HOOK_WORKFLOW,
       ['qjs-budget-token'],
-      {},
+      {
+        async beforeCreate(data) {
+          if (data.eventType === 'hook_created') offsetMs = 30 * 60_000;
+        },
+      },
       'quickjs'
     );
-    // The replay budget runs out right after the pass that created the hook,
-    // so the delivery hands its message off instead of suspending cleanly.
-    let exhaustAfterHook = true;
-    const exhausted = vi
-      .spyOn(ReplayBudget.prototype, 'isExhausted')
-      .mockImplementation(
-        () => exhaustAfterHook && eventsOf(world, 'hook_created').length > 0
-      );
     try {
       expect(await world.deliver(start)).toEqual({ timeoutSeconds: 0 });
       expect(hasConsumedPosition(await getWorld(), runId)).toBe(false);
     } finally {
-      exhaustAfterHook = false;
-      exhausted.mockRestore();
+      clock.mockRestore();
     }
 
     // The handed-off delivery suspends cleanly and records it.

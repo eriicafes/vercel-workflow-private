@@ -532,6 +532,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@eriicafes/workflow-native':
+        specifier: ^0.4.1
+        version: 0.4.1
       '@jridgewell/trace-mapping':
         specifier: 0.3.31
         version: 0.3.31
@@ -3596,6 +3599,10 @@ packages:
 
   '@epic-web/invariant@1.0.0':
     resolution: {integrity: sha512-lrTPqgvfFQtR/eY/qkIzp98OGdNJu0m5ji3q/nJI8v3SXkRKEnWiOxMmbvcSoAIzv/cGiuvRy57k4suKQSAdwA==}
+
+  '@eriicafes/workflow-native@0.4.1':
+    resolution: {integrity: sha512-bi92EOEZDIMAbU2GQ5IMBMFKYNMsqCyY1kQLNP6BFzAV4hmjhHteVsBWs7E4CySbTZlzXHmAd3i2TU9iR9RzFg==}
+    engines: {node: '>=20'}
 
   '@esbuild-kit/core-utils@3.3.2':
     resolution: {integrity: sha512-sPRAnw9CdSsRmEtnsl2WXWdyquogVpB3yZ3dgwJfe8zrOzTsV7cJvmwrKVa+0ma5BoiGJ+BoqkMvawbayKUsqQ==}
@@ -19339,6 +19346,10 @@ snapshots:
     optional: true
 
   '@epic-web/invariant@1.0.0': {}
+
+  '@eriicafes/workflow-native@0.4.1':
+    dependencies:
+      cbor-x: 1.6.9
 
   '@esbuild-kit/core-utils@3.3.2':
     dependencies:

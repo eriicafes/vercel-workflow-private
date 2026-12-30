@@ -28,7 +28,6 @@ import {
   setupOrchestratorRun,
 } from '../../test-support/orchestrator-harness.js';
 import { setWorld } from '../world.js';
-import { InBandWriter } from './in-band-writer.js';
 import { getOrchestratorRateWaitMs } from './live-feed.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -743,7 +742,12 @@ describe.each(
   }, 60_000);
 });
 
-registerStepFunction('rl_batch_step', async (n: number) => n + 1);
+/** Called as an `rl_batch_step` body returns. */
+let onBatchStepBody: () => void = () => {};
+registerStepFunction('rl_batch_step', async (n: number) => {
+  onBatchStepBody();
+  return n + 1;
+});
 
 /** A step, a call on an idle key, then another step. */
 const stepThenFreeCall = `${header}
@@ -754,24 +758,20 @@ const stepThenFreeCall = `${header}
     return await step(one);
   }${registerWorkflow()}`;
 
+/** 1ms timers a workflow gets to go from a step's body to its next call. */
+const TIMERS_TO_RATE_CALL = 200;
+
 /**
- * A `beforeCreate` that holds the run's first `step_started` until the
- * workflow's rate limit call has reached the in-band writer. The step's
- * outcome then queues behind that write, and the call joins its batch,
- * however slow the machine. (A fixed write delay let a loaded one send the
- * outcome alone before the call was made.)
+ * A `beforeCreate` that holds the run's first `step_started` until its body
+ * has run and the workflow has had time to make its rate limit call. The
+ * step's outcome then queues behind that write, and the call joins its batch.
+ * The hold is counted in timers that fire one after the other, so it grows
+ * with how slow the machine is. (A fixed write delay let a loaded one send the outcome alone
+ * before the call was made.)
  */
 function holdStepStartUntilRateCall() {
-  const rateCallMade = withResolvers<void>();
-  const create = InBandWriter.prototype.create;
-  vi.spyOn(InBandWriter.prototype, 'create').mockImplementation(function (
-    this: InBandWriter,
-    ...args: Parameters<typeof create>
-  ) {
-    const result = create.apply(this, args);
-    if (args[0].eventType === 'rate_created') rateCallMade.resolve();
-    return result;
-  } as typeof create);
+  const bodyRan = withResolvers<void>();
+  onBatchStepBody = () => bodyRan.resolve();
   let held = false;
   return async (
     data: { eventType: string },
@@ -780,7 +780,10 @@ function holdStepStartUntilRateCall() {
   ) => {
     if (held || source?.batch || data.eventType !== 'step_started') return;
     held = true;
-    await rateCallMade.promise;
+    await bodyRan.promise;
+    for (let timer = 0; timer < TIMERS_TO_RATE_CALL; timer++) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
   };
 }
 
@@ -788,7 +791,7 @@ describe.each(
   ENGINES
 )('a rate limit call beside run-ahead writes (%s)', (engine) => {
   afterEach(() => {
-    vi.restoreAllMocks();
+    onBatchStepBody = () => {};
     vi.unstubAllEnvs();
     setWorld(undefined);
   });

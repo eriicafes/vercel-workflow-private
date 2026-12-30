@@ -72,3 +72,27 @@ export async function afterRunCancelled(
 ): Promise<void> {
   await notifyParentOfRunCompletion(world, run, 'cancelled');
 }
+
+/**
+ * After the native core ended a run (`Done.runEnded`): the run's lifecycle
+ * hooks. The core resumed the parent's completion hook itself, as part of
+ * the delivery that wrote the terminal event.
+ */
+export function afterNativeRunEnded(
+  runId: string,
+  workflowName: string,
+  status: string,
+  error: unknown,
+  encryptionKey: PayloadKey | undefined,
+  errorCode: string
+): void {
+  if (status === 'completed') dispatchRunCompletedHooks(runId, workflowName);
+  else if (status === 'failed')
+    dispatchRunFailedHooks(
+      runId,
+      workflowName,
+      error,
+      encryptionKey,
+      errorCode
+    );
+}

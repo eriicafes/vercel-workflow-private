@@ -338,7 +338,11 @@ describe('workflowEntrypoint replay guards', () => {
       resumeId: '01JQZ0000000000000000000000',
       hookId: 'hook_1',
       token: 'tok_1',
-      payload: { serialized: true },
+      payload: await dehydrateStepReturnValue(
+        { resumed: true },
+        workflowRun.runId,
+        undefined
+      ),
       payloadDigest: 'sha256:abc',
       deploymentId: 'dpl_origin',
     };

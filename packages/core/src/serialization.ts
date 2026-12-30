@@ -225,7 +225,7 @@ const FRAME_HEADER_SIZE = 4;
  * `cause` (the underlying DOMException) that would otherwise be unwrapped
  * and reframed as a `SerializationError`.
  */
-function unwrapSerializationCause(error: unknown): unknown {
+export function unwrapSerializationCause(error: unknown): unknown {
   rethrowIfRuntimeError(error);
   if (error instanceof SerializationError && error.cause !== undefined) {
     return error.cause;
@@ -4519,7 +4519,9 @@ export async function dehydrateStepReturnValue(
   runReadyBarrier?: Promise<unknown>,
   readbackOps: Promise<void>[] = ops,
   framedAbortStreams = false,
-  stateContext?: StateContext
+  stateContext?: StateContext,
+  /** Reducers the caller adds, after the step's own. */
+  extraReducers: Record<string, (value: any) => any> = {}
 ): Promise<Uint8Array | unknown> {
   if (v1Compat) {
     const str = stringify(
@@ -4542,18 +4544,21 @@ export async function dehydrateStepReturnValue(
     const result = await stepModule.serialize(value, key, {
       global,
       stateContext,
-      extraReducers: getStreamAndRequestReducers(
-        getStepReducers(
-          global,
-          ops,
-          runId,
-          key,
-          framedByteStreams,
-          runReadyBarrier,
-          readbackOps,
-          framedAbortStreams
-        )
-      ),
+      extraReducers: {
+        ...getStreamAndRequestReducers(
+          getStepReducers(
+            global,
+            ops,
+            runId,
+            key,
+            framedByteStreams,
+            runReadyBarrier,
+            readbackOps,
+            framedAbortStreams
+          )
+        ),
+        ...extraReducers,
+      },
       compression,
       compressionStats,
     });

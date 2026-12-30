@@ -2,16 +2,18 @@ import { createHash } from 'node:crypto';
 import { quickjsAssetDigests } from './quickjs-assets.generated.js';
 import type { WorkflowAssetLoader } from './quickjs-runtime.js';
 
-// Unbundled core (including the builder) resolves its own dependency.
-// Dev servers can rebundle core into the app, so also follow the package
-// chain from the app for strict pnpm layouts.
-function installedLoader(): WorkflowAssetLoader {
+/**
+ * Reads the files of an installed package core depends on. Unbundled core
+ * (including the builder) resolves its own dependency. Dev servers can
+ * rebundle core into the app, so also follow the package chain from the app
+ * for strict pnpm layouts.
+ */
+export function installedLoader(pkg = 'quickjs-wasi'): WorkflowAssetLoader {
   // Use Node's resolver only at runtime. Otherwise Turbopack tries to
   // bundle the .so files as JS modules even on routes with a loader.
   const { createRequire } = process.getBuiltinModule('node:module');
   const { readFile } = process.getBuiltinModule('node:fs/promises');
   let req: NodeJS.Require;
-  const pkg = 'quickjs-wasi';
   try {
     req = createRequire(import.meta.url);
     req.resolve(pkg);

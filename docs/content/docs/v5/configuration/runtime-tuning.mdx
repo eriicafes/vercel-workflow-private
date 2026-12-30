@@ -374,6 +374,17 @@ Within the lease, other invocations defer the step's backstop message; past it t
 the runtime reads this setting only for these runs. Runs that use the in-band fence have no backstop messages, because an inline step belongs to the orchestrator invocation that created it.
 </Spec8Note>
 
+## Native core
+
+### `WORKFLOW_NATIVE`
+
+- Default: `1`
+- Values: `0` or `1`
+
+The native core, a WebAssembly module, decides what each delivery of a run on spec 9 or later reads, writes and executes. Older runs use the JavaScript orchestrator.
+
+Change it when: you need to rule the native core out while debugging. `0` runs every delivery on the JavaScript orchestrator. Runs move between the two without migration.
+
 ## Workflow VM engine
 
 | Variable | Default | What it does |

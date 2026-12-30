@@ -23,7 +23,6 @@ import {
   stepMessagesOf,
 } from '../../test-support/orchestrator-harness.js';
 import { TURBO_FIRST_DELIVERY_MAX_AGE_MS } from '../constants.js';
-import { ReplayBudget } from '../replay-budget.js';
 import { setWorld } from '../world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -733,6 +732,14 @@ describe.each([
       const { world, start } = await setup(twoSteps, [1, 2], {
         rotateHandoff: (held) => realNow() - +held.createdAt >= MESSAGE_AGE_MS,
         async beforeCreate(data) {
+          // More than the replay budget passes while the outcome is written.
+          if (
+            engine === 'quickjs' &&
+            data.eventType === 'step_completed' &&
+            world.rotations === 0
+          ) {
+            offsetMs += 30 * 60_000;
+          }
           if (data.eventType === 'run_started' && world.rotations > 0) {
             onBody = () => release();
             await bodyRan;
@@ -740,13 +747,6 @@ describe.each([
         },
       });
       start.createdAt = new Date(realNow() - MESSAGE_AGE_MS);
-      if (engine === 'quickjs') {
-        vi.spyOn(ReplayBudget.prototype, 'isExhausted').mockImplementation(
-          () =>
-            world.rotations === 0 &&
-            world.events.some((e) => e.eventType === 'step_completed')
-        );
-      }
 
       expect(await world.deliver(start)).toEqual({ timeoutSeconds: 0 });
       expect(world.rotations).toBe(1);

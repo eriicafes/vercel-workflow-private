@@ -818,8 +818,12 @@ async function drive(
   };
 }
 
+// These tests pin when the JavaScript orchestrator keeps its VM, how many
+// reads it makes, and its answers to a World that omits the skipped-slot
+// report, so they run on it rather than on the native core.
 describe('retained VM through the inline replay loop', () => {
   beforeEach(() => {
+    vi.stubEnv('WORKFLOW_NATIVE', '0');
     createContextSpy.mockClear();
     barrierArmObservations.length = 0;
   });

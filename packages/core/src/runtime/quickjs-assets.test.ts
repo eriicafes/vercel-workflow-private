@@ -11,6 +11,7 @@ import {
   __clearCompiledQuickJSAssetsForTests,
   getQuickJSBaselineDictionary,
 } from './quickjs-runtime.js';
+import { NATIVE_CORE_ASSET } from './workflow-native-asset.js';
 import { setWorld } from './world.js';
 
 vi.mock('@vercel/functions', () => ({ waitUntil: vi.fn() }));
@@ -26,8 +27,8 @@ const code = `async function workflow() { return 42; }${registerWorkflow()}`;
 describe.each([8, 9])('QuickJS asset delivery (spec %i)', (runSpecVersion) => {
   it('does not read engine files for Node runs', async () => {
     const read = vi.spyOn(assets, 'readQuickJSAssets');
-    const loadAsset = vi.fn(async () => {
-      throw new Error('unexpected engine read');
+    const loadAsset = vi.fn(async (name: string): Promise<Uint8Array> => {
+      throw new Error(`unexpected read of ${name}`);
     });
     const { world, start } = await setupOrchestratorRun(
       code,
@@ -38,7 +39,10 @@ describe.each([8, 9])('QuickJS asset delivery (spec %i)', (runSpecVersion) => {
     );
     await world.deliver(start);
     expect(await runResult(world)).toBe(42);
-    expect(loadAsset).not.toHaveBeenCalled();
+    // The native core's own module is no engine file.
+    expect(
+      loadAsset.mock.calls.filter(([name]) => name !== NATIVE_CORE_ASSET)
+    ).toEqual([]);
     expect(read).not.toHaveBeenCalled();
   });
 

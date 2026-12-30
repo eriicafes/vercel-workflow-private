@@ -335,6 +335,7 @@ describe.each([
         'headers.so',
         'url.so',
         'structured-clone.so',
+        'workflow-native.wasm',
       ];
       for (const name of engineFiles) {
         const bytes = await fs.readFile(

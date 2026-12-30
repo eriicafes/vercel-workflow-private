@@ -104,6 +104,7 @@ minimumReleaseAgeExclude:
   # exact version.
   - 'mixpart'
   - '@workflow/*'
+  - '@eriicafes/*'
   - 'esbuild'
   - '@esbuild/*'
   - '@sveltejs/load-config'
