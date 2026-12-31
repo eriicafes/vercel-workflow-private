@@ -292,6 +292,12 @@ A connection the server ends emits `'error'` on its `pg` client; with no listene
 
 [[packages/world-postgres/src/index.ts#createOwnedPool|`createOwnedPool`]] applies it to the pool `createWorld()` creates. A pool passed as `pool` stays the caller's: the World adds no listeners and `close()` does not end it, so the helper is exported for callers to apply themselves.
 
+### Postgres World reads without payloads
+
+With `resolveData: 'none'`, run, step and hook reads select NULL in place of the payload columns the result drops, so Postgres neither reads nor sends them.
+
+The row keeps the shape of a full one, so [[packages/world-postgres/src/storage.ts#createRunsStorage|run]] and [[packages/world-postgres/src/storage.ts#createStepsStorage|step]] reads parse and filter it as they do any other. The run schema allows an output on completed runs only, so [[packages/world-postgres/src/storage.ts#outputUnlessCompleted|`outputUnlessCompleted`]] still reads the output of every other run: a row that has one fails validation, and startup recovery skips and logs it, as with a full read. A payload that is dropped is not decoded, so one that is not valid CBOR fails only the reads that return it. Event reads still select `eventData`, because `'none'` keeps some of its fields (`stepName`, `token`). `hooks.getByToken` still selects the metadata: no caller asks it for `'none'`.
+
 ### Postgres World pooled and direct connections
 
 `@workflow/world-postgres` supports split pooled and direct Postgres endpoints (Supabase, Neon, PlanetScale Postgres) and poolers that disallow prepared statements without provider-specific flags.
