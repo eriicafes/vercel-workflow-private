@@ -161,6 +161,94 @@ describe('useWorkflowTraceViewerData', () => {
     expect(result.current.events[0]).toMatchObject({ eventId: 'evt-1' });
   });
 
+  describe('a run that completes while the first page is read', () => {
+    const RUN_COMPLETED = {
+      eventId: 'evt-9',
+      runId: 'run-1',
+      eventType: 'run_completed',
+      createdAt: new Date(),
+      eventData: {},
+    };
+
+    /** Serves `atFirst` to the first read and all of `stored` to later ones. */
+    function serve(atFirst: any[], stored: any[], hasCursor = true) {
+      vi.mocked(fetchRun).mockResolvedValue({
+        success: true,
+        data: {
+          ...WORKFLOW_RUN,
+          status: 'completed',
+          completedAt: new Date(),
+        } as WorkflowRun,
+      });
+      let first = true;
+      vi.mocked(fetchEvents).mockImplementation((
+        async (_env, _id, opts: any) => {
+          if (opts?.withData) return eventsPage([], { hasMore: false });
+          const log = first ? atFirst : stored;
+          first = false;
+          return eventsPage(log.slice(Number(opts.cursor ?? 0)), {
+            cursor: hasCursor ? String(log.length) : undefined,
+            hasMore: false,
+          }) as typeof fetchEvents);
+        }
+      );
+    }
+
+    async function load() {
+      const { result } = renderHook(() =>
+        useWorkflowTraceViewerData(env, 'run-1', { live: true })
+      );
+      await waitFor(() => expect(result.current.loading).toBe(false));
+      return result.current;
+    }
+
+    it.each([
+      ['with a cursor', true],
+      ['without a cursor', false],
+    ])('shows its last events %s', async (_, hasCursor) => {
+      const events = makeEvents(0, 3);
+      const stored = [...events, RUN_COMPLETED];
+      serve(events.slice(0, 1), stored, hasCursor);
+
+      const { events: shown, hasMoreTraceData } = await load();
+      expect(shown.map(({ eventId }) => eventId)).toEqual(
+        stored.map(({ eventId }) => eventId)
+      );
+      expect(hasMoreTraceData).toBe(false);
+      expect(pageFetchCount()).toBe(2);
+    });
+
+    it('reads a complete log only once', async () => {
+      const stored = [...makeEvents(0, 3), RUN_COMPLETED];
+      serve(stored, stored);
+
+      expect((await load()).events).toHaveLength(4);
+      expect(pageFetchCount()).toBe(1);
+    });
+
+    it('keeps the first page and reports the error when the second read fails', async () => {
+      serve(makeEvents(0, 2), []);
+      const read = vi.mocked(fetchEvents).getMockImplementation()!;
+      vi.mocked(fetchEvents).mockImplementation(async (...args) =>
+        pageFetchCount() > 1 && !isProbe(args)
+          ? {
+              success: false,
+              error: {
+                message: 'unavailable',
+                layer: 'API' as const,
+                cause: 'down',
+                request: { operation: 'fetchEvents', params: {} },
+              },
+            }
+          : read(...args)
+      );
+
+      const { events, error } = await load();
+      expect(events).toHaveLength(2);
+      expect(error?.message).toBe('unavailable');
+    });
+  });
+
   it('uses correct page sizes for initial load', async () => {
     vi.mocked(fetchRun).mockResolvedValue({
       success: true,
