@@ -170,6 +170,12 @@ The bytes go through the modules the JavaScript orchestrator uses: the snapshot 
 
 [[packages/core/src/native/quickjs-checkpoint.test.ts]] alternates deliveries of one run between the JavaScript orchestrator and the native core, stored and parked, encrypted or not, and compares the results with a run on the JavaScript orchestrator alone.
 
+## Frozen state on the native core
+
+A run on `node:vm` keeps its frozen state in the host's [[packages/core/src/serialization/state-refs.ts#StateContext]], as the JavaScript orchestrator does, when the native core answers a delivery with `stateRecords`.
+
+The host then reads and writes the state records itself, so a step costs what it changed. An inline step reads its input with the state of the replay that wrote it; a retry or a background step recovers it from the log. With a core that doesn't answer so, the core keeps the state and [[packages/core/src/native/frozen.ts#FrozenIdentities]] carries each object's identity. Both write the same record format.
+
 ## Architecture notes
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
