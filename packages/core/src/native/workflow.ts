@@ -108,6 +108,8 @@ import {
 import { FrozenIdentities } from './frozen.js';
 
 const DEVL = new TextEncoder().encode('devl');
+/** The most bytes the core draws for one `randomBytes` command. */
+const MAX_RANDOM_BYTES = 1 << 16;
 
 /** Devalue text as a value of the core: its `devl` prefix, then the text. */
 export function devl(text: Uint8Array | string): Uint8Array {
@@ -374,11 +376,11 @@ export class HeldWorkflow {
       get: (target, prop) => {
         if (prop === 'getRandomValues')
           return (array: Uint8Array) => {
-            const { bytes } = this.command({
-              type: 'randomBytes',
-              count: array.length,
-            });
-            array.set(bytes);
+            for (let at = 0; at < array.length; at += MAX_RANDOM_BYTES) {
+              const count = Math.min(array.length - at, MAX_RANDOM_BYTES);
+              const { bytes } = this.command({ type: 'randomBytes', count });
+              array.set(bytes, at);
+            }
             return array;
           };
         if (prop === 'randomUUID')

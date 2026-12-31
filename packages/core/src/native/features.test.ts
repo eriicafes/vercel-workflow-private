@@ -57,6 +57,14 @@ const CODE = bundle(
     metadata: `async function metadata() {
       return [globalThis[Symbol.for("WORKFLOW_CONTEXT")].url, await stepUrl()];
     }`,
+    randomBytes: `async function randomBytes() {
+      const draw = (n) => {
+        const bytes = crypto.getRandomValues(new Uint8Array(n));
+        return [bytes[0], bytes[n - 1], bytes.reduce((a, b) => a + b, 0)];
+      };
+      return [draw(65536), draw(65537), draw(200_000), await id(Math.random()),
+        crypto.getRandomValues(new Uint8Array(0)).length];
+    }`,
     aborts: `async function aborts() {
       const controller = new AbortController();
       const before = await readSignal(controller.signal);
@@ -139,6 +147,7 @@ describe('the native core runs these features as the JavaScript orchestrator doe
 
   for (const name of [
     'metadata',
+    'randomBytes',
     'aborts',
     'stepAborts',
     'attributes',
