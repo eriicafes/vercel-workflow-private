@@ -31,10 +31,12 @@ import { version } from './version.js';
  */
 const pools = globalSingleton('@workflow/world-vercel//httpPools', 1, () => ({
   dispatcher: undefined as RetryAgent | undefined,
+  longPollDispatcher: undefined as RetryAgent | undefined,
   queueDispatcher: undefined as RetryAgent | undefined,
   streamDispatcher: undefined as RetryAgent | undefined,
   streamCloseDispatcher: undefined as RetryAgent | undefined,
   nodeHttpAgents: undefined as NodeHttpAgents | undefined,
+  longPollNodeHttpAgents: undefined as NodeHttpAgents | undefined,
 }));
 
 /**
@@ -136,6 +138,33 @@ export const DEFAULT_AGENT_OPTIONS = {
   // HTTP/1.1 pipelining is disabled (pipelining: 1) because it causes
   // head-of-line blocking that deadlocks the webhook respondWith mechanism.
   pipelining: 1,
+} as const;
+
+/**
+ * Connections the run-status long polls may open, on a pool of their own.
+ *
+ * Each `await run.returnValue` keeps one request open for up to 50s. On the
+ * default pool, 8 of them take every connection, and every other control-plane
+ * read in the process then waits for one of those runs to finish.
+ *
+ * HTTP/1.1, one wait per connection, although HTTP/2 would need fewer sockets:
+ *
+ * - undici fails every stream on a connection when the peer sends GOAWAY, even
+ *   a graceful one, so one connection rotation would cut up to 100 waits. A
+ *   wait cut late in its budget cannot be repeated inside the request deadline,
+ *   and that turns long polling off for the process (see `isLongPollUnusable`).
+ * - The `pipelining` depth HTTP/2 needs also applies when the peer only speaks
+ *   HTTP/1.1, where a held response blocks all responses behind it.
+ *
+ * The cap bounds file descriptors: a Vercel Function has 1,024 for everything
+ * it does. Waits past the cap queue here, away from other requests.
+ */
+export const LONG_POLL_AGENT_CONNECTIONS = 256;
+
+/** Options for the run-status long-poll agent; see LONG_POLL_AGENT_CONNECTIONS. */
+export const LONG_POLL_AGENT_OPTIONS = {
+  ...DEFAULT_AGENT_OPTIONS,
+  connections: LONG_POLL_AGENT_CONNECTIONS,
 } as const;
 
 /**
@@ -902,12 +931,14 @@ function resolveDispatcher(
  * Shared `node:http` / `node:https` connection pool for `WORKFLOW_NODE_HTTP`
  * mode, or `undefined` when the request should go over undici.
  *
- * There is one pool rather than the four the undici side maintains, because
- * the four differ only in the two things Node's core client cannot express:
- * HTTP/2 (with its multiplexing and receive windows) and a `RetryAgent` policy.
- * Strip those and the remaining configuration is `BASE_AGENT_OPTIONS`, which is
- * identical across all four, so splitting the pool would buy nothing but
- * fragmentation of the sockets.
+ * There is one pool rather than the four the undici side maintains for ordinary
+ * requests, because the four differ only in the two things Node's core client
+ * cannot express: HTTP/2 (with its multiplexing and receive windows) and a
+ * `RetryAgent` policy. Strip those and the remaining configuration is
+ * `BASE_AGENT_OPTIONS`, which is identical across all four, so splitting the
+ * pool would buy nothing but fragmentation of the sockets. Run-status long polls
+ * do differ in what is left, their connection cap, so they keep a pool of their
+ * own; see getLongPollNodeHttpAgents.
  *
  * Built on first use and then kept for the life of the process: keep-alive is
  * the point, and a pool rebuilt per request would open a connection per
@@ -925,10 +956,30 @@ export function getNodeHttpAgents(
   return pools.nodeHttpAgents;
 }
 
-/** Drop the shared node:http pool. Exported for tests; production keeps it. */
+/**
+ * `getNodeHttpAgents` for run-status long polls: same rules, separate sockets.
+ * See LONG_POLL_AGENT_CONNECTIONS.
+ */
+export function getLongPollNodeHttpAgents(
+  config?: APIConfig
+): NodeHttpAgents | undefined {
+  if (config?.dispatcher) return undefined;
+  if (!isNodeHttpEnabled()) return undefined;
+  pools.longPollNodeHttpAgents ??= createNodeHttpAgents({
+    maxSockets: LONG_POLL_AGENT_OPTIONS.connections,
+    keepAliveMs: LONG_POLL_AGENT_OPTIONS.keepAliveTimeout,
+  });
+  return pools.longPollNodeHttpAgents;
+}
+
+/** Drop the shared node:http pools. Exported for tests; production keeps them. */
 export function _resetNodeHttpAgentsForTests(): void {
   if (pools.nodeHttpAgents) destroyNodeHttpAgents(pools.nodeHttpAgents);
   pools.nodeHttpAgents = undefined;
+  if (pools.longPollNodeHttpAgents) {
+    destroyNodeHttpAgents(pools.longPollNodeHttpAgents);
+  }
+  pools.longPollNodeHttpAgents = undefined;
 }
 
 /**
@@ -938,6 +989,14 @@ export function _resetNodeHttpAgentsForTests(): void {
  */
 export function getDispatcher(config?: APIConfig): unknown {
   return resolveDispatcher(config, getDefaultDispatcher);
+}
+
+/**
+ * Resolves the dispatcher for run-status long polls: the caller's override, or
+ * the shared long-poll agent. See LONG_POLL_AGENT_CONNECTIONS.
+ */
+export function getLongPollDispatcher(config?: APIConfig): unknown {
+  return resolveDispatcher(config, getDefaultLongPollDispatcher);
 }
 
 /**
@@ -1018,7 +1077,7 @@ export function getStreamCloseDispatcher(config?: APIConfig): unknown {
 
 /** Build a shared undici RetryAgent wrapping an Agent with the given options. */
 function makeRetryDispatcher(
-  agentOptions: typeof DEFAULT_AGENT_OPTIONS,
+  agentOptions: Agent.Options,
   retryOptions: RetryHandler.RetryOptions
 ): RetryAgent {
   return new RetryAgent(new Agent(agentOptions), retryOptions);
@@ -1196,6 +1255,15 @@ function getDefaultDispatcher(): RetryAgent {
     RETRY_AGENT_OPTIONS
   );
   return pools.dispatcher;
+}
+
+/** Shared agent for run-status long polls; see LONG_POLL_AGENT_CONNECTIONS. */
+function getDefaultLongPollDispatcher(): RetryAgent {
+  pools.longPollDispatcher ??= makeRetryDispatcher(
+    LONG_POLL_AGENT_OPTIONS,
+    RETRY_AGENT_OPTIONS
+  );
+  return pools.longPollDispatcher;
 }
 
 /**

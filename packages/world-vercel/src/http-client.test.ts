@@ -33,6 +33,8 @@ import {
   EVENTS_REQUEST_TIMEOUT_MS,
   getDispatcher,
   getEventsDispatcher,
+  getLongPollDispatcher,
+  getLongPollNodeHttpAgents,
   getNodeHttpAgents,
   getQueueAgentOptions,
   getQueueDispatcher,
@@ -41,6 +43,7 @@ import {
   getStreamDispatcher,
   h2MultiplexInterceptor,
   isRecyclableTransportError,
+  LONG_POLL_AGENT_OPTIONS,
   NODE_HTTP_BODY_TIMEOUT_MS,
   NODE_HTTP_HEADERS_TIMEOUT_MS,
   noteEventsTransportOutcome,
@@ -76,6 +79,27 @@ describe('getDispatcher', () => {
   it('returns the caller-supplied dispatcher when provided', () => {
     const custom = {};
     expect(getDispatcher({ dispatcher: custom })).toBe(custom);
+  });
+});
+
+describe('getLongPollDispatcher', () => {
+  it('returns its own shared dispatcher, distinct from the default', () => {
+    expect(getLongPollDispatcher()).toBe(getLongPollDispatcher());
+    expect(getLongPollDispatcher()).not.toBe(getDispatcher());
+  });
+
+  it('returns the caller-supplied dispatcher when provided', () => {
+    const custom = {};
+    expect(getLongPollDispatcher({ dispatcher: custom })).toBe(custom);
+  });
+
+  // A held response blocks every response pipelined behind it.
+  it('never shares a connection between two waits', () => {
+    expect(LONG_POLL_AGENT_OPTIONS.allowH2).toBe(false);
+    expect(LONG_POLL_AGENT_OPTIONS.pipelining).toBe(1);
+    expect(LONG_POLL_AGENT_OPTIONS.connections).toBeGreaterThan(
+      DEFAULT_AGENT_OPTIONS.connections
+    );
   });
 });
 
@@ -1271,9 +1295,10 @@ describe('node:http mode', () => {
   // `undefined` is the contract, not a placeholder: it is the signal the two
   // dispatch sites read to send the request over `node:http` / `node:https`
   // instead. Every call site in this package sources its dispatcher from one
-  // of these four getters, so covering them covers the transport switch.
+  // of these five getters, so covering them covers the transport switch.
   it('hands every call site an undefined dispatcher', () => {
     expect(getDispatcher()).toBeUndefined();
+    expect(getLongPollDispatcher()).toBeUndefined();
     expect(getEventsDispatcher()).toBeUndefined();
     expect(getStreamDispatcher()).toBeUndefined();
     expect(getStreamCloseDispatcher()).toBeUndefined();
@@ -1353,9 +1378,9 @@ describe('node:http mode', () => {
   });
 
   // Keep-alive is the whole reason the pool exists, so it must outlive a
-  // single request. One pool serves every call site, because the four undici
-  // agents differ only in HTTP/2 and retry settings that Node's client has no
-  // equivalent for.
+  // single request. One pool serves every ordinary call site, because the four
+  // undici agents behind them differ only in HTTP/2 and retry settings that
+  // Node's client has no equivalent for.
   it('reuses one socket pool across calls', () => {
     const agents = getNodeHttpAgents();
     expect(agents).toBeDefined();
@@ -1371,14 +1396,26 @@ describe('node:http mode', () => {
     );
   });
 
+  it('gives run-status long polls a socket pool of their own', () => {
+    const agents = getLongPollNodeHttpAgents();
+    expect(agents).toBeDefined();
+    expect(getLongPollNodeHttpAgents()).toBe(agents);
+    expect(agents).not.toBe(getNodeHttpAgents());
+    expect(agents?.https.options.maxSockets).toBe(
+      LONG_POLL_AGENT_OPTIONS.connections
+    );
+  });
+
   // Same rule as the dispatcher getters: supplying a dispatcher is an
   // instruction to use undici, so the request must stay on `fetch`.
   it('builds no pool when the caller supplied a dispatcher', () => {
     expect(getNodeHttpAgents({ dispatcher: {} })).toBeUndefined();
+    expect(getLongPollNodeHttpAgents({ dispatcher: {} })).toBeUndefined();
   });
 
   it('builds no pool when the flag is off', () => {
     vi.stubEnv(NODE_HTTP_ENV_VAR, '0');
     expect(getNodeHttpAgents()).toBeUndefined();
+    expect(getLongPollNodeHttpAgents()).toBeUndefined();
   });
 });

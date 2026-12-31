@@ -8,6 +8,8 @@ import { decode, encode } from 'cbor-x';
 import type { z } from 'zod';
 import {
   getDispatcher,
+  getLongPollDispatcher,
+  getLongPollNodeHttpAgents,
   getNodeHttpAgents,
   NODE_HTTP_BODY_TIMEOUT_MS,
   NODE_HTTP_HEADERS_TIMEOUT_MS,
@@ -353,6 +355,7 @@ export async function makeRequest<T>({
   data,
   onResponse,
   retryConnectTimeout = false,
+  longPoll = false,
 }: {
   endpoint: string;
   options?: Omit<RequestInit, 'body'>;
@@ -364,6 +367,8 @@ export async function makeRequest<T>({
   onResponse?: (response: Response) => void;
   /** Retry an idempotent read once when connecting timed out before a request was sent. */
   retryConnectTimeout?: boolean;
+  /** The backend holds this request open, so send it on the long-poll pool. */
+  longPoll?: boolean;
 }): Promise<T> {
   // Normalized once: `Request` used to do this uppercasing on the way into
   // `fetch`, and both the idempotency check and the curl repro read it.
@@ -434,7 +439,9 @@ export async function makeRequest<T>({
         // and the headers) sit outside the try on purpose: the catch below
         // reads everything it sees as a failure of the request on the wire,
         // and these run before there is one.
-        const nodeAgents = getNodeHttpAgents(config);
+        const nodeAgents = longPoll
+          ? getLongPollNodeHttpAgents(config)
+          : getNodeHttpAgents(config);
         const undiciRequest = nodeAgents
           ? undefined
           : new Request(url, {
@@ -450,7 +457,11 @@ export async function makeRequest<T>({
               // transport, which never follows redirects.
               redirect: 'manual',
             });
-        const undiciDispatcher = nodeAgents ? undefined : getDispatcher(config);
+        const undiciDispatcher = nodeAgents
+          ? undefined
+          : longPoll
+            ? getLongPollDispatcher(config)
+            : getDispatcher(config);
         // Both transports issue the same span against the same URL, so this
         // is the only thing that tells them apart in a trace.
         span?.setAttributes({

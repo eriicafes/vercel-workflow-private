@@ -282,6 +282,7 @@ async function readRun(
     options: { method: 'GET', ...(signal ? { signal } : {}) },
     config,
     retryConnectTimeout: true,
+    longPoll: waitMs !== undefined,
     schema: (remoteRefBehavior === 'lazy'
       ? WorkflowRunWireWithRefsSchema
       : WorkflowRunWireSchema) as any,
