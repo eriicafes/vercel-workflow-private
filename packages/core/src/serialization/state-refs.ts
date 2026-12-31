@@ -17,8 +17,9 @@ import { PayloadAliases } from './payload-aliases.js';
  * can't change, so Workflow can tell what it already holds by identity. It is
  * written as a reference when it is a version this invocation knows, as only
  * its change from the known version its unchanged objects belong to, and
- * whole otherwise. Long strings that already arrived in a
- * hook payload or the run input are written as references to that payload.
+ * whole otherwise, also when it has none of that version's keys. Long strings
+ * that already arrived in a hook payload or the run input are written as
+ * references to that payload.
  * Readers rebuild values from the run's own log, so nothing refers outside it.
  *
  * Only versions a reader of the log can see are referenceable: step outputs,
@@ -637,18 +638,56 @@ export class StateContext {
   private closestInput(value: object): string | undefined {
     let best: string | undefined;
     let bestBytes = Number.POSITIVE_INFINITY;
+    let wholeBytes: number | undefined;
     for (const version of this.recentInputs) {
       const entry = this.version(version);
       if (entry === undefined) continue;
-      const ops = diffState(entry.value, value);
-      if (ops.some((op) => op.op === 'set' && op.path.length === 0)) continue;
-      const bytes = opsBytes(ops);
+      let bytes: number;
+      if (this.keepsNothing(entry.value, value)) {
+        // Would be written whole, which costs the value itself.
+        wholeBytes ??= jsonBytes(value);
+        bytes = wholeBytes;
+      } else {
+        const ops = diffState(entry.value, value);
+        if (ops.some((op) => op.op === 'set' && op.path.length === 0)) continue;
+        bytes = opsBytes(ops);
+      }
       if (bytes < bestBytes) {
         best = version;
         bestBytes = bytes;
       }
     }
     return best;
+  }
+
+  /**
+   * Whether a value has none of its base's keys, like one row taken out of a
+   * map of rows. Its change would delete every key of the base and set every
+   * key of the value, so the value alone is shorter however large the base is,
+   * and a reader has no objects of the base to share with it. Not when a
+   * change could refer to a source's string: a whole value can't.
+   */
+  private keepsNothing(base: unknown, value: object): boolean {
+    if (!isPlainObject(base) || !isPlainObject(value)) return false;
+    const keys = Object.keys(value);
+    return (
+      // An empty value may equal its base.
+      keys.length > 0 &&
+      !keys.some((key) => Object.hasOwn(base, key)) &&
+      !this.holdsSourceString(value)
+    );
+  }
+
+  /** Whether `withSourceRefs` would find a string to replace in a value. */
+  private holdsSourceString(v: unknown): boolean {
+    if (!this.writesSourceRefs || this.strings.size === 0) return false;
+    if (typeof v === 'string')
+      return v.length >= SOURCE_STRING_MIN && this.strings.has(v);
+    if (Array.isArray(v)) return v.some((x) => this.holdsSourceString(x));
+    return (
+      isPlainObject(v) &&
+      Object.keys(v).some((key) => this.holdsSourceString(v[key]))
+    );
   }
 
   /** Remembers a version, its value, and which objects it holds. */
@@ -740,6 +779,11 @@ export class StateContext {
     const base =
       baseVersion === undefined ? undefined : this.version(baseVersion);
     if (baseVersion !== undefined && base !== undefined) {
+      // In a log of its own, or a reader would make two equal rows written one
+      // after the other the same object (see `shareWithPrevious`). One id
+      // names both the log and the version, as rows can be many.
+      if (this.keepsNothing(base.value, value))
+        return this.writeFull(value, undefined, register, undefined);
       const ops = diffState(base.value, value);
       // The same data as a known version, in new objects: refer to it.
       if (ops.length === 0) {
@@ -786,11 +830,12 @@ export class StateContext {
 
   private writeFull(
     value: object,
-    logId: string,
+    inLogId: string | undefined,
     register: boolean,
     measured: Measured | undefined
   ): unknown {
     const version = this.allocateId();
+    const logId = inLogId ?? version;
     if (register)
       this.register(version, {
         logId,

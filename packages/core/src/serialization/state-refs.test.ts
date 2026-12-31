@@ -1308,4 +1308,94 @@ describe('frozen values stored by reference', () => {
     ]);
     expect(() => context.ingest(patch)).toThrow(/cannot be recovered/);
   });
+
+  describe('values that keep nothing of their base', () => {
+    type Row = { name: string; at?: { city: string } };
+    const load = (body: StateContext, count: number, row: (i: number) => Row) =>
+      read(
+        write(
+          {
+            rows: produce({} as Record<string, Row>, (d) => {
+              for (let i = 0; i < count; i++) d[`row_${i}`] = row(i);
+            }),
+          },
+          body
+        ),
+        body
+      ).rows as Record<string, Row>;
+    const input = (value: unknown, stateContext: StateContext) =>
+      workflow.serialize(value, { stateContext, stateInput: true });
+
+    it('writes rows of a map whole, at a size that does not depend on the map', () => {
+      const sizes = [5, 500].map((count) => {
+        const body = new StateContext();
+        const rows = load(body, count, (i) => ({
+          name: `n${i}`,
+          at: { city: 'c' },
+        }));
+        const bytes = input({ args: [rows.row_3] }, body);
+        expect(recordKinds(bytes)).toEqual({ args: ['full'] });
+        // Readable without the log, so a queued step need not rebuild the map.
+        expect(read(bytes, new StateContext()).args[0]).toStrictEqual(
+          rows.row_3
+        );
+        return bytes.length;
+      });
+      expect(sizes[0]).toBe(sizes[1]);
+    });
+
+    it('keeps equal rows separate objects, and later versions of a row changes to it', () => {
+      const body = new StateContext();
+      const rows = load(body, 50, () => ({ name: 'n', at: { city: 'c' } }));
+      const reader = new StateContext();
+      const [a, b] = read(
+        write({ picked: [rows.row_1, rows.row_2] }, body),
+        reader
+      ).picked as Row[];
+      expect(a).toStrictEqual(b);
+      expect(a).not.toBe(b);
+      expect(a.at).not.toBe(b.at);
+      const next = write(
+        {
+          row: produce(b, (d) => {
+            d.name = 'm';
+          }),
+        },
+        reader
+      );
+      expect(recordKinds(next)).toEqual({ row: 'patch' });
+      expect(read(next, reader).row.at).toBe(b.at);
+    });
+
+    it('writes flat rows of a map given to the step whole', () => {
+      const body = new StateContext();
+      const rows = load(body, 50, (i) => ({ name: `n${i}` }));
+      const given = workflow.deserialize(input({ rows }, body), {
+        stateContext: body,
+        stateInput: true,
+      }) as { rows: Record<string, Row> };
+      const out = write({ picked: [given.rows.row_7] }, body.forStep());
+      expect(recordKinds(out)).toEqual({ picked: ['full'] });
+      expect(read(out, new StateContext()).picked).toStrictEqual([
+        { name: 'n7' },
+      ]);
+    });
+
+    it('still writes a change where one keeps a key or refers to a source', () => {
+      const body = new StateContext();
+      const long = 'a message delivered by a hook '.repeat(20);
+      const rows = load(body, 50, (i) => ({
+        name: i === 1 ? long : 'n',
+        at: { city: 'c' },
+      }));
+      body.addSource('hook:e1', { text: long });
+      expect(text(write({ row: rows.row_1 }, body))).toContain('"patch"');
+      const reader = new StateContext();
+      const all = read(write({ rows }, new StateContext()), reader).rows;
+      const kept = write({ rest: Object.freeze({ row_4: all.row_4 }) }, reader);
+      expect(recordKinds(kept)).toEqual({ rest: 'patch' });
+      expect(read(kept, reader).rest).toStrictEqual({ row_4: rows.row_4 });
+      expect(read(kept, reader).rest.row_4).toBe(all.row_4);
+    });
+  });
 });
