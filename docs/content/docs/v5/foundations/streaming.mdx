@@ -664,7 +664,7 @@ What the reader receives depends on the state of the stream when it connects:
 
 ### Long reads and reconnects
 
-`run.getReadable()` reconnects when a World's read connection ends before the stream does, for example when the World limits how long one read response lasts. Connections can also end cleanly in the middle of a stream, which looks like a complete stream, so `run.getReadable()` treats the end of a connection as the end of the stream only if the World reports the stream as closed and every chunk up to its end has been delivered. Otherwise it reconnects and continues from the next undelivered chunk. It handles a connection that fails with an error the same way.
+`run.getReadable()` reconnects when a World's read connection ends before the stream does, for example when the World limits how long one read response lasts. Connections can also end cleanly in the middle of a stream, which looks like a complete stream, so `run.getReadable()` treats the end of a connection as the end of the stream only if the World reports the stream as closed and every chunk up to its end has been delivered. Otherwise it reconnects and continues from the next undelivered chunk. It handles a connection that fails with an error the same way. While the World can't be reached, it waits between attempts, from 100 milliseconds up to 2 seconds, so with the default limits a read survives an outage of about 90 seconds.
 
 The read fails with a `StreamError` (exported from `workflow/errors`) in three cases:
 
