@@ -4448,7 +4448,9 @@ export async function hydrateStepArguments(
     stateContext: bound,
     stateInput: true,
     recoverStateContext: async (data: unknown) => {
-      const recovered = await recoverStateContext(runId, key, data);
+      const recovered = await recoverStateContext(runId, key, data, {
+        untilRead: true,
+      });
       if (recovered && collected) recovered.stats.collectedReplayContexts++;
       return recovered;
     },

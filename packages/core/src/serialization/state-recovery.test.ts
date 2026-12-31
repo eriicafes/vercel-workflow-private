@@ -139,6 +139,74 @@ describe('recoverStateContext', () => {
     ).toBe(1);
   });
 
+  describe('with a log longer than one page', () => {
+    /** A log of `count` events with the referenced output at `at`, honoring each page's limit. */
+    function log(output: unknown, at: number, count: number) {
+      world.runs.get.mockResolvedValue({ input: undefined });
+      world.events.list.mockImplementation(async ({ pagination }) => {
+        const start = Number(pagination.cursor ?? 0);
+        const end = Math.min(count, start + pagination.limit);
+        return {
+          data: Array.from({ length: end - start }, (_, i) =>
+            start + i === at
+              ? { eventType: 'step_completed', eventData: { result: output } }
+              : { eventType: 'step_started' }
+          ),
+          hasMore: end < count,
+          cursor: String(end),
+        };
+      });
+    }
+    const limits = () =>
+      world.events.list.mock.calls.map(([{ pagination }]) => pagination.limit);
+    const history = [{ role: 'user', content: 'hi' }];
+
+    it('stops for a step once the log holds what its input refers to', async () => {
+      const { output, input } = stored();
+      log(output, 1, 5_000);
+      const early = await hydrateStepArguments(input, 'wrun_1', undefined);
+      expect(early).toEqual({ history });
+      expect(limits()).toEqual([100]);
+
+      world.events.list.mockClear();
+      log(output, 1_500, 5_000);
+      const later = await hydrateStepArguments(input, 'wrun_1', undefined);
+      expect(later).toEqual({ history });
+      expect(limits()).toEqual([100, 1000, 1000]);
+
+      world.events.list.mockClear();
+      log(output, 4_999, 5_000);
+      const last = await hydrateStepArguments(input, 'wrun_1', undefined);
+      expect(last).toEqual({ history });
+      expect(limits()).toEqual([100, 1000, 1000, 1000, 1000, 1000]);
+    });
+
+    it('reads the whole log for a caller that keeps the context', async () => {
+      const { output, input } = stored();
+      log(output, 1, 1_500);
+      await recoverStateContext('wrun_1', undefined, input);
+      expect(limits()).toEqual([1000, 1000]);
+    });
+
+    it('fails a step whose version is not in the log only after reading all of it', async () => {
+      const { input } = stored();
+      log(undefined, -1, 1_500);
+      await expect(
+        hydrateStepArguments(input, 'wrun_1', undefined)
+      ).rejects.toThrow(/Missing workflow state version/);
+      expect(limits()).toEqual([100, 1000, 1000]);
+    });
+  });
+
+  it('reports the run read failing when both reads fail', async () => {
+    const { input } = stored();
+    world.runs.get.mockRejectedValue(new Error('no run'));
+    world.events.list.mockRejectedValue(new Error('no events'));
+    await expect(
+      recoverStateContext('wrun_1', undefined, input)
+    ).rejects.toThrow(/run's input.*no run/);
+  });
+
   it('reports a World read failure as retryable infrastructure, not a step failure', async () => {
     const { input } = stored();
     world.runs.get.mockResolvedValue({ input: undefined });
