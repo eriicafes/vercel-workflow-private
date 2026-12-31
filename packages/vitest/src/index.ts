@@ -1,5 +1,5 @@
 import { mkdir } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BaseBuilder, createBaseBuilderConfig } from '@workflow/builders';
 import type { Run } from '@workflow/core/runtime';
@@ -27,6 +27,9 @@ import {
 } from './workflow-refs.js';
 
 export type { WorkflowRef } from './workflow-refs.js';
+
+const FLOW_BUNDLE = 'combined.mjs';
+const STEPS_BUNDLE = '__step_registrations.mjs';
 
 class VitestBuilder extends BaseBuilder {
   #outDir: string;
@@ -59,17 +62,31 @@ class VitestBuilder extends BaseBuilder {
     this.#outDir = outDir;
   }
 
+  /**
+   * Leaves out the bundles of an earlier build: esbuild refuses to overwrite
+   * its own input. Only `.workflow-vitest` is ignored by name, and a custom
+   * `outDir` can also hold source files, which still count.
+   */
+  protected override async getInputFiles(): Promise<string[]> {
+    const bundles = new Set([
+      join(this.#outDir, FLOW_BUNDLE),
+      join(this.#outDir, STEPS_BUNDLE),
+    ]);
+    const inputFiles = await super.getInputFiles();
+    return inputFiles.filter((file) => !bundles.has(resolve(file)));
+  }
+
   override async build(): Promise<void> {
     const inputFiles = await this.getInputFiles();
     await mkdir(this.#outDir, { recursive: true });
 
-    const flowOutfile = join(this.#outDir, 'combined.mjs');
+    const flowOutfile = join(this.#outDir, FLOW_BUNDLE);
 
     // V2: Build combined bundle that includes both step registrations
     // and workflow entrypoint in a single handler.
     const result = await this.createCombinedBundle({
       inputFiles,
-      stepsOutfile: join(this.#outDir, '__step_registrations.mjs'),
+      stepsOutfile: join(this.#outDir, STEPS_BUNDLE),
       flowOutfile,
       format: 'esm',
       bundleFinalOutput: false,
@@ -249,7 +266,7 @@ export async function setupWorkflowTests(
   // V2: Single combined handler for both workflow and step execution.
   world.registerHandler(
     '__wkf_workflow_',
-    createLazyHandler(join(outDir, 'combined.mjs'))
+    createLazyHandler(join(outDir, FLOW_BUNDLE))
   );
 
   // Handlers must be registered before start(): if recoverActiveRuns is ever
