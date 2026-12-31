@@ -82,6 +82,10 @@ import {
   peekFormatPrefix,
 } from './serialization/format.js';
 import {
+  FRAME_HEADER_SIZE,
+  FrameBuffer,
+} from './serialization/frame-buffer.js';
+import {
   type GuestCodeStats,
   getBaseClassPrototype,
   isInstanceOfPrototype,
@@ -197,16 +201,6 @@ export function getStreamType(stream: ReadableStream): 'bytes' | undefined {
     return 'bytes';
   } catch {}
 }
-
-/**
- * Frame format for stream chunks:
- *   [4-byte big-endian length][format-prefixed payload]
- *
- * Each chunk is independently framed so the deserializer can find
- * chunk boundaries even when multiple chunks are concatenated or
- * split across transport reads.
- */
-const FRAME_HEADER_SIZE = 4;
 
 /**
  * The mode-specific serializers (`./serialization/{client,step,workflow}.ts`)
@@ -426,7 +420,7 @@ export function getDeserializeStream(
   cryptoKey: EncryptionKeyParam
 ): TransformStream<Uint8Array, any> {
   const decoder = new TextDecoder();
-  let buffer = new Uint8Array(0);
+  const buffer = new FrameBuffer();
   // Resolve the key input once on first use and cache the result.
   const keyState = {
     resolved: false,
@@ -436,13 +430,6 @@ export function getDeserializeStream(
   // the same ephemeral public key, so this turns an ECDH per frame into an
   // ECDH per writer.
   let openSession: ReturnType<typeof createOpenSession> | undefined;
-
-  function appendToBuffer(data: Uint8Array) {
-    const newBuffer = new Uint8Array(buffer.length + data.length);
-    newBuffer.set(buffer, 0);
-    newBuffer.set(data, buffer.length);
-    buffer = newBuffer;
-  }
 
   async function processFrames(
     controller: TransformStreamDefaultController<any>
@@ -457,22 +444,17 @@ export function getDeserializeStream(
     }
 
     // Try to extract complete length-prefixed frames
-    while (buffer.length >= FRAME_HEADER_SIZE) {
-      const frameLength = new DataView(
-        buffer.buffer,
-        buffer.byteOffset,
-        buffer.byteLength
-      ).getUint32(0, false);
-
-      if (buffer.length < FRAME_HEADER_SIZE + frameLength) {
+    for (;;) {
+      const frameLength = buffer.peekFrameLength();
+      if (
+        frameLength === undefined ||
+        buffer.length < FRAME_HEADER_SIZE + frameLength
+      ) {
         break; // Incomplete frame, wait for more data
       }
 
-      const frameData = buffer.slice(
-        FRAME_HEADER_SIZE,
-        FRAME_HEADER_SIZE + frameLength
-      );
-      buffer = buffer.slice(FRAME_HEADER_SIZE + frameLength);
+      buffer.take(FRAME_HEADER_SIZE);
+      const frameData = buffer.take(frameLength);
 
       let { format, payload } = decodeFormatPrefix(frameData);
 
@@ -553,13 +535,13 @@ export function getDeserializeStream(
           possibleLength < 100_000_000 // sanity check: < 100MB
         ) {
           // Looks like framed data
-          appendToBuffer(chunk);
+          buffer.append(chunk);
           await processFrames(controller);
           return;
         }
       } else if (buffer.length > 0) {
         // Already in framed mode (have buffered data)
-        appendToBuffer(chunk);
+        buffer.append(chunk);
         await processFrames(controller);
         return;
       }
@@ -682,25 +664,15 @@ export function getByteUnframingStream(): TransformStream<
   Uint8Array,
   Uint8Array
 > {
-  let buffer = new Uint8Array(0);
-
-  function appendToBuffer(data: Uint8Array) {
-    const next = new Uint8Array(buffer.length + data.length);
-    next.set(buffer, 0);
-    next.set(data, buffer.length);
-    buffer = next;
-  }
+  const buffer = new FrameBuffer();
 
   return new TransformStream<Uint8Array, Uint8Array>({
     transform(chunk, controller) {
-      if (chunk.length > 0) appendToBuffer(chunk);
+      buffer.append(chunk);
 
-      while (buffer.length >= FRAME_HEADER_SIZE) {
-        const frameLength = new DataView(
-          buffer.buffer,
-          buffer.byteOffset,
-          buffer.byteLength
-        ).getUint32(0, false);
+      for (;;) {
+        const frameLength = buffer.peekFrameLength();
+        if (frameLength === undefined) break;
 
         if (frameLength > MAX_FRAME_SIZE) {
           controller.error(
@@ -713,11 +685,10 @@ export function getByteUnframingStream(): TransformStream<
           return;
         }
 
-        const total = FRAME_HEADER_SIZE + frameLength;
-        if (buffer.length < total) break;
+        if (buffer.length < FRAME_HEADER_SIZE + frameLength) break;
 
-        controller.enqueue(buffer.slice(FRAME_HEADER_SIZE, total));
-        buffer = buffer.slice(total);
+        buffer.take(FRAME_HEADER_SIZE);
+        controller.enqueue(buffer.take(frameLength));
       }
     },
     flush(controller) {
@@ -1036,7 +1007,7 @@ export function createReconnectingFramedStream(
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let canceled = false;
   let cancelReason: unknown;
-  let buffer = new Uint8Array(0);
+  const buffer = new FrameBuffer();
   // Read telemetry (same semantics as WorkflowServerReadableStream):
   // dispatch time, first-connect duration, first-frame latch, and totals.
   let readStart: number | undefined;
@@ -1159,7 +1130,7 @@ export function createReconnectingFramedStream(
     // frame boundary at the new index.
     currentStartIndex += consumedFrames;
     consumedFrames = 0;
-    buffer = new Uint8Array(0);
+    buffer.clear();
 
     // Retry the reopen itself against the reconnect budget. A transient
     // failure of connect() (the server briefly unavailable during the
@@ -1280,27 +1251,17 @@ export function createReconnectingFramedStream(
         }
 
         // Append to buffer and emit all complete frames.
-        const incoming = result.value;
-        if (incoming.length > 0) {
-          const combined = new Uint8Array(buffer.length + incoming.length);
-          combined.set(buffer, 0);
-          combined.set(incoming, buffer.length);
-          buffer = combined;
-        }
+        buffer.append(result.value);
 
         let emitted = false;
-        while (buffer.length >= FRAME_HEADER_SIZE) {
-          const frameLength = new DataView(
-            buffer.buffer,
-            buffer.byteOffset,
-            buffer.byteLength
-          ).getUint32(0, false);
+        for (;;) {
+          const frameLength = buffer.peekFrameLength();
+          if (frameLength === undefined) break;
           const total = FRAME_HEADER_SIZE + frameLength;
           if (buffer.length < total) break;
           // Forward the entire framed chunk (header + payload) to the
           // downstream deserializer, which already expects this layout.
-          controller.enqueue(buffer.slice(0, total));
-          buffer = buffer.slice(total);
+          controller.enqueue(buffer.take(total));
           consumedFrames++;
           chunksDelivered++;
           bytesDelivered += total;
