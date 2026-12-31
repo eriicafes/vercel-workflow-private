@@ -303,6 +303,141 @@ if (process.platform === 'win32') {
       expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
     }, 60_000);
 
+    describe('0039', () => {
+      const before = journal
+        .filter((e) => e.when < entry('0039').when)
+        .map((e) => e.tag);
+      const built = [
+        'workflow_runs_name_id_index',
+        'workflow_runs_status_id_index',
+        'workflow_steps_run_id_step_id_index',
+      ];
+
+      /** A database at 0038 with rows, one run and its steps older than the rest. */
+      async function populatedDatabase() {
+        const { name, pool } = await createDatabase();
+        await migrate(pool, { migrationsFolder: migrationsFolder(before) });
+        await pool.query(
+          `INSERT INTO workflow.workflow_runs (id, deployment_id, status, name)
+           SELECT 'wrun_' || lpad(i::text, 5, '0'), 'd',
+                  (CASE WHEN i <= 300 THEN 'cancelled' ELSE 'completed' END)::workflow.status,
+                  CASE WHEN i <= 300 THEN 'old' ELSE 'new' END
+             FROM generate_series(1, 5000) i`
+        );
+        await pool.query(
+          `INSERT INTO workflow.workflow_steps (run_id, step_id, step_name, status, attempt)
+           SELECT CASE WHEN i <= 300 THEN 'wrun_00001' ELSE 'wrun_00002' END,
+                  'step_' || lpad(i::text, 5, '0'), 's', 'completed', 1
+             FROM generate_series(1, 5000) i`
+        );
+        await pool.query('ANALYZE workflow.workflow_runs');
+        await pool.query('ANALYZE workflow.workflow_steps');
+        return { name, pool };
+      }
+
+      /** The storage file of each index `built` names, and whether it is valid. */
+      async function indexes(pool: Pool) {
+        const { rows } = await pool.query<{
+          name: string;
+          file: string;
+          valid: boolean;
+        }>(
+          `SELECT c.relname AS name, pg_relation_filenode(c.oid)::text AS file,
+                  i.indisvalid AS valid
+             FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid
+            WHERE c.relname = ANY($1) ORDER BY c.relname`,
+          [built]
+        );
+        return rows;
+      }
+
+      test('lets a page of old rows be read from its index', async () => {
+        const { name, pool } = await populatedDatabase();
+        const page = async (table: string, where: string, id: string) => {
+          const query = `SELECT ${id} AS id FROM workflow.${table}
+            WHERE ${where} ORDER BY ${id} DESC LIMIT 21`;
+          const plan = await pool.query(`EXPLAIN ${query}`);
+          return {
+            plan: plan.rows.map((row) => row['QUERY PLAN']).join('\n'),
+            ids: (await pool.query(query)).rows.map((row) => row.id),
+          };
+        };
+        const pages = () =>
+          Promise.all([
+            page('workflow_runs', `name = 'old'`, 'id'),
+            page('workflow_runs', `status = 'cancelled'`, 'id'),
+            page('workflow_steps', `run_id = 'wrun_00001'`, 'step_id'),
+          ]);
+        const old = await pages();
+
+        await migrate(pool, { migrationsFolder: MIGRATIONS });
+
+        const now = await pages();
+        expect(now.map(({ ids }) => ids)).toEqual(old.map(({ ids }) => ids));
+        for (const [i, { plan }] of now.entries()) {
+          expect(plan).toContain(built[i]);
+          expect(plan).not.toContain('Sort');
+        }
+        expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
+      });
+
+      test('keeps indexes built beforehand, and rebuilds an invalid one', async () => {
+        const { name, pool } = await populatedDatabase();
+        await pool.query(
+          'CREATE INDEX CONCURRENTLY workflow_runs_name_id_index ON workflow.workflow_runs (name, id)'
+        );
+        await pool.query(
+          'CREATE INDEX CONCURRENTLY workflow_runs_status_id_index ON workflow.workflow_runs (status, id)'
+        );
+        await pool.query(
+          'CREATE INDEX CONCURRENTLY workflow_steps_run_id_step_id_index ON workflow.workflow_steps (run_id, step_id)'
+        );
+        // What a concurrent build that failed leaves behind.
+        await pool.query(
+          `UPDATE pg_index SET indisvalid = false
+            WHERE indexrelid = 'workflow.workflow_steps_run_id_step_id_index'::regclass`
+        );
+        const [byName, byStatus, invalid] = await indexes(pool);
+
+        await migrate(pool, { migrationsFolder: MIGRATIONS });
+
+        const after = await indexes(pool);
+        expect(after.slice(0, 2)).toEqual([byName, byStatus]);
+        expect(after[2]).toMatchObject({ name: invalid?.name, valid: true });
+        expect(after[2]?.file).not.toBe(invalid?.file);
+        expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
+      });
+
+      test('does not deadlock with a transaction that reads and then writes', async () => {
+        const { name, pool } = await populatedDatabase();
+        const writer = await pool.connect();
+        let migrated: Promise<unknown>;
+        try {
+          await writer.query('BEGIN');
+          await writer.query('SELECT 1 FROM workflow.workflow_steps LIMIT 1');
+          migrated = migrate(pool, { migrationsFolder: MIGRATIONS });
+          await expect
+            .poll(async () => {
+              const { rows } = await pool.query(
+                'SELECT 1 FROM pg_locks WHERE NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())'
+              );
+              return rows.length;
+            })
+            .toBeGreaterThan(0);
+          await writer.query(
+            `UPDATE workflow.workflow_steps SET attempt = 2 WHERE step_id = 'step_00001'`
+          );
+          await writer.query('COMMIT');
+        } finally {
+          writer.release();
+        }
+
+        await migrated;
+
+        expect(await schemaOf(name)).toEqual(await schemaOf(fresh));
+      });
+    });
+
     test('applies each migration once when two callers race', async () => {
       const { name, pool } = await createDatabase();
       await drizzleBootstrap(pool, migrationsFolder(V4_3));

@@ -132,7 +132,7 @@ The chart needs KEDA in the cluster and an image whose entrypoint reads `WORKFLO
 
 ## Upgrade an existing database
 
-Run `bootstrap` whenever you upgrade `@workflow/world-postgres`, before the new version handles workflows, and upgrade `workflow` with it so both stay on the same release. On a new database, that's all. Existing databases need care with three migrations.
+Run `bootstrap` whenever you upgrade `@workflow/world-postgres`, before the new version handles workflows, and upgrade `workflow` with it so both stay on the same release. On a new database, that's all. Existing databases need care with four migrations.
 
 ### Timestamp time zones
 
@@ -153,6 +153,10 @@ Stop workers running a previous version before your app passes `hook` to `start(
 Migration `0037_add_locks` adds the `workflow_lock_keys` and `workflow_lock_calls` tables that [`experimental_lock()`](/docs/api-reference/workflow/lock) keeps its keys in. Every Postgres World on this version needs it, because the end of every run releases the lock calls it made. It only creates tables, so it takes no locks on existing ones. Apply it with the rest of the migrations before deploying this version.
 
 `workflow_lock_keys` keeps one row for every key ever locked, even once no call holds or waits on it. The row holds the key's last fencing token, which is how a key's tokens keep increasing for as long as the database lives, so neither the retention sweep nor a purge deletes it. An idle key's row is small, but an app that locks one key per entity (such as `stripe:${accountId}`) adds a row per entity.
+
+### List indexes
+
+Migration `0039_add_list_indexes` replaces three indexes on `workflow_runs` and `workflow_steps`, so that listing an older run's steps, or runs by workflow name or status, doesn't read every newer row. It blocks reads and writes on both tables until the new indexes are built, which takes a few seconds per million rows. To avoid that on a large database, build them first with `CREATE INDEX CONCURRENTLY`, as the migration file describes, and then run `bootstrap`. The migration waits at most 10 seconds for its locks. If a long transaction holds them, `bootstrap` fails and you can run it again. Processes on the previous version work with the new indexes.
 
 ## Related
 

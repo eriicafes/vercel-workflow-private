@@ -274,6 +274,8 @@ The World's migrations go through [[packages/world-postgres/src/migrator.ts#migr
 
 The Drizzle schema declares each column's type as the migrations create it; [[packages/world-postgres/test/run-spec-version.test.ts|`run-spec-version.test.ts`]] compares every column against a migrated database. `workflow_runs.spec_version` is `varchar` (migration 0005), unlike the other tables' `integer` `spec_version`. Converting it would rewrite `workflow_runs` under an ACCESS EXCLUSIVE lock, so it keeps its type: the schema maps it to a number, and SQL compares it through [[packages/world-postgres/src/drizzle/schema.ts#runSpecVersion|`runSpecVersion`]], its integer cast, since the column itself compares as text (`'10' < '9'`).
 
+`steps.list` and a filtered `runs.list` page in id order, so their indexes hold the id after the filter column: `workflow_steps (run_id, step_id)`, `workflow_runs (name, id)` and `workflow_runs (status, id)` (migration 0039). An index on the filter column alone lets Postgres walk the primary key past every newer row in the table to find a page of old ones. The migration that swaps an index takes ACCESS EXCLUSIVE before the build, because a build's SHARE lock followed by the drop deadlocks with a transaction that has read the table and then writes it.
+
 ### Postgres World connection errors
 
 A connection the server ends emits `'error'` on its `pg` client; with no listener that ends the process, so pools need listeners on the pool and on each client.
