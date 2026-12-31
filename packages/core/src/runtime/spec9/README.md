@@ -905,7 +905,7 @@ With `{ inBandFence: true }`, `mintedSpecVersion` returns 9 when `WORKFLOW_SPEC_
 
 **Persist the bookkeeping fields** the runtime adds to `eventData` and return them from `events.list()`: `inline` and `creatorMessageId` on `step_created`, `inline` on an inline step's first `step_started`, `creatorMessageId` on `wait_created` and on an orchestrator's `step_retrying`, `attempt` on `step_started`, `step_retrying` and `step_failed`, and `stepName` on every step event. A step's `step_completed` and `step_failed` carry the run's `workflowName`, as does a `hook_received` written by `resumeHook()` or `resumeWebhook()` on a spec 9 run; older runtimes omit it, so treat it as optional.
 
-**Batch writes.** The runtime writes a suspension's step and wait creations as one batch when `createBatch` exists, and one at a time otherwise. Events land in request order at consecutive positions; a batch is not atomic, and each item reports its own outcome. Batch params carry `inBand`, `expectedSeqInBand` and `eventCount` for the whole block; allocate the block in one fenced allocation and return its skipped-slot report and `allocated` at the top level of the result. Reject the whole batch, with a request-level error, for anything other than step and wait events, and for a batch over your own size caps.
+**Batch writes.** The runtime writes a suspension's step and wait creations as one batch when `createBatch` exists, and one at a time otherwise. If you also declare `batchOutcomeBarrier`, it completes sleeps due together with batches of `wait_completed` events. Events land in request order at consecutive positions; a batch is not atomic, and each item reports its own outcome. Batch params carry `inBand`, `expectedSeqInBand` and `eventCount` for the whole block; allocate the block in one fenced allocation and return its skipped-slot report and `allocated` at the top level of the result. Reject the whole batch, with a request-level error, for anything other than step and wait events, and for a batch over your own size caps.
 
 #### Single-writer guarantee and the in-band fence
 
@@ -1344,7 +1344,7 @@ export async function resizeAll(urls: string[]) {
 | Constant | Value |
 |---|---|
 | `WORKFLOW_MAX_INLINE_STEPS` | 3 by default, clamped to 0..16 |
-| Events per in-band creation `createBatch` | 64, and 512 KiB (payload bytes plus 1 KiB per event) |
+| Events per in-band creation `createBatch`, and per batch of sleep completions | 64, and 512 KiB (payload bytes plus 1 KiB per event) |
 | Run-ahead write groups and speculative creation batch | 16 events (not the fan-out's creation batches) |
 | Step messages per queue batch request (node engine) | 16, requests sent in parallel; world-vercel's own ceiling is 100 |
 | Inline window, and `WORKFLOW_INLINE_STEP_DEADLINE_MARGIN_MS` | 2, 5 or 10 min; no inline step starts within 60 s of its end |
@@ -1526,6 +1526,8 @@ The end-of-run drain skips `hook_disposed` for non-retained hooks, since the ter
 ### Timers and waits
 
 On spec 9 the orchestrator writes both events of a sleep in-band: `wait_created` when the workflow reaches `sleep()`, and `wait_completed` at the top of a pass once the wait is due. Between the two, a timer message wakes the run. A timer is a delayed orchestrator message carrying `waitContinuation`, the wait it is for, and every timer carries an idempotency key ([Timer keys](#timer-keys)).
+
+On a World that declares `capabilities.batchOutcomeBarrier`, the node engine writes the `wait_completed` of consecutive due sleeps in batches of up to 64, never across a rate limit or lock call, and consumes each in order behind the batch's skipped-slot report. A refused batch, or a refused item and those behind it, is not an answer about the sleep: each is written again on its own, that write's answer decides, and the delivery batches no more completions. A batch cannot carry a divergence recovery's report, so the completion that owes it goes out alone. The QuickJS engine, and any other World, complete sleeps one write at a time.
 
 QuickJS remembers a `wait_completed` it committed before starting the VM even when the write did not return every event below it. The live loop reads the missing events before delivering the completion, without writing it again.
 
