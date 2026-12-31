@@ -5,6 +5,9 @@ import { globalSingleton } from '@workflow/utils';
 const INLINE_SOURCE_MAP_MARKER =
   '//# sourceMappingURL=data:application/json;base64,';
 
+/** Matches one character that cannot be part of a base64 payload. */
+const NON_BASE64_CHAR = /[^A-Za-z0-9+/=]/;
+
 /**
  * Strip the trailing `//# sourceMappingURL=data:…` comment from a JS
  * bundle. Returns the input unchanged if no trailing inline map is
@@ -17,12 +20,17 @@ const INLINE_SOURCE_MAP_MARKER =
  * reads the map (and it can do so against the original, unstripped
  * string).
  *
- * Implemented as a linear `lastIndexOf` + character scan rather than a
- * regex: on webpack dev-server bundles (tens of MB, with hundreds of
- * per-module inline map comments embedded in eval strings) a
- * `String.replace` regex over the bundle blows V8's call stack
+ * Implemented as a linear `lastIndexOf` + character scan rather than one
+ * regex for the whole comment: on webpack dev-server bundles (tens of MB,
+ * with hundreds of per-module inline map comments embedded in eval strings)
+ * a `String.replace` regex over the bundle blows V8's call stack
  * ("RangeError: Maximum call stack size exceeded"), wedging every
  * workflow invocation on that framework.
+ *
+ * QuickJS deliveries call this on every wake, so the payload scan looks for
+ * the first character that ends it, which V8 does several times faster than
+ * a `charCodeAt` loop. Keep that pattern to a single character: one that
+ * repeats (`+`, `*`) would grow the regex backtrack stack with the payload.
  */
 export function stripInlineSourceMap(workflowCode: string): string {
   const idx = workflowCode.lastIndexOf(INLINE_SOURCE_MAP_MARKER);
@@ -31,10 +39,12 @@ export function stripInlineSourceMap(workflowCode: string): string {
   // after the marker must be base64 payload followed by optional
   // whitespace. A mid-bundle occurrence (e.g. inside a string literal)
   // is left untouched.
-  let i = idx + INLINE_SOURCE_MAP_MARKER.length;
-  const payloadStart = i;
+  const payloadStart = idx + INLINE_SOURCE_MAP_MARKER.length;
   const n = workflowCode.length;
-  while (i < n && isBase64Char(workflowCode.charCodeAt(i))) i++;
+  const payloadLength = workflowCode
+    .slice(payloadStart)
+    .search(NON_BASE64_CHAR);
+  let i = payloadLength === -1 ? n : payloadStart + payloadLength;
   if (i === payloadStart) return workflowCode;
   while (i < n) {
     const c = workflowCode.charCodeAt(i);
