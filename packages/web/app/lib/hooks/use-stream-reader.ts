@@ -104,6 +104,7 @@ export function useStreamReader(
   const chunkIdRef = useRef(0);
   const frameCountRef = useRef(0);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pollRef = useRef<() => Promise<void>>(undefined);
   const runStatusRef = useRef(runStatus);
   runStatusRef.current = runStatus;
   const serverCursorRef = useRef<string | null>(null);
@@ -405,6 +406,7 @@ export function useStreamReader(
           ? await deriveRunPayloadKeys(encryptionKey)
           : undefined;
 
+        const startedActive = isRunActive(runStatusRef.current);
         const initialChunks: StreamChunk[] = [];
         const result = await fetchAndParse(initialChunks, cryptoKey);
 
@@ -431,10 +433,13 @@ export function useStreamReader(
           return;
         }
 
-        if (isRunActive(runStatusRef.current)) {
+        if (startedActive || isRunActive(runStatusRef.current)) {
           setIsLive(true);
           const poll = async () => {
+            pollTimerRef.current = null;
             if (!mounted || abortController.signal.aborted) return;
+            // A read that starts after the run ended is the last one.
+            const isLast = !isRunActive(runStatusRef.current);
             try {
               const newChunks: StreamChunk[] = [];
               const pollResult = await fetchAndParse(newChunks, cryptoKey, {
@@ -466,11 +471,19 @@ export function useStreamReader(
             } catch (err) {
               console.warn('Stream poll error:', err);
             }
-            if (mounted && !abortController.signal.aborted) {
-              pollTimerRef.current = setTimeout(poll, POLL_INTERVAL_MS);
-            }
+            if (!mounted || abortController.signal.aborted) return;
+            if (isLast) setIsLive(false);
+            else scheduleNextPoll();
           };
-          pollTimerRef.current = setTimeout(poll, POLL_INTERVAL_MS);
+          // At once when the run ended during a read: it may have missed data.
+          const scheduleNextPoll = () => {
+            pollTimerRef.current = setTimeout(
+              poll,
+              isRunActive(runStatusRef.current) ? POLL_INTERVAL_MS : 0
+            );
+          };
+          pollRef.current = poll;
+          scheduleNextPoll();
         } else {
           setIsLive(false);
         }
@@ -497,12 +510,11 @@ export function useStreamReader(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [env, streamId, runId, encryptionKey, processFrame]);
 
-  // When run finishes, stop polling
+  // When run finishes, read what was written since the last poll, then stop
   useEffect(() => {
     if (!isRunActive(runStatus) && pollTimerRef.current) {
       clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-      setIsLive(false);
+      void pollRef.current?.();
     }
   }, [runStatus]);
 
