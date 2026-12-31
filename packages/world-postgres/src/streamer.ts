@@ -310,29 +310,33 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
       }
 
       const resource = getMutex(key);
-      await resource.mutex.andThen(async () => {
-        const chunks = await drizzle
-          .select({
-            id: streams.chunkId,
-            eof: streams.eof,
-            data: chunkDataUnlessRunDeleted,
-          })
-          .from(streams)
-          .where(
-            and(
-              eq(streams.streamId, parsed.streamId),
-              between(
-                streams.chunkId,
-                parsed.firstChunkId ?? parsed.chunkId,
-                parsed.chunkId
+      try {
+        await resource.mutex.andThen(async () => {
+          const chunks = await drizzle
+            .select({
+              id: streams.chunkId,
+              eof: streams.eof,
+              data: chunkDataUnlessRunDeleted,
+            })
+            .from(streams)
+            .where(
+              and(
+                eq(streams.streamId, parsed.streamId),
+                between(
+                  streams.chunkId,
+                  parsed.firstChunkId ?? parsed.chunkId,
+                  parsed.chunkId
+                )
               )
             )
-          )
-          .orderBy(streams.chunkId);
-        for (const chunk of chunks) {
-          events.emit(key, chunk);
-        }
-      });
+            .orderBy(streams.chunkId);
+          for (const chunk of chunks) {
+            events.emit(key, chunk);
+          }
+        });
+      } finally {
+        resource[Symbol.dispose]();
+      }
     },
     { onReconnect: () => replayActiveStreams() }
   );

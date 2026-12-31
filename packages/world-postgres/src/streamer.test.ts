@@ -173,6 +173,69 @@ describe('postgres streamer reader listener cleanup', () => {
     }
   });
 
+  it.each([
+    ['delivers', async () => []],
+    [
+      'fails to read',
+      async () => {
+        throw new Error('query failed');
+      },
+    ],
+  ])('releases the lock of a stream when a notification %s', async (_, rows) => {
+    let onNotification: ((msg: unknown) => void) | undefined;
+    vi.mocked(Client).mockImplementationOnce(function Client() {
+      return {
+        connect: vi.fn(async () => {}),
+        query: vi.fn(async () => {}),
+        on: vi.fn((event: string, listener: (msg: unknown) => void) => {
+          if (event === 'notification') onNotification = listener;
+        }),
+        removeListener: vi.fn(),
+        end: vi.fn(async () => {}),
+      } as unknown as Client;
+    });
+    // The streamer keeps its locks private, so catch the map they are put in.
+    const locks = new Set<Map<unknown, unknown>>();
+    const set = Map.prototype.set;
+    vi.spyOn(Map.prototype, 'set').mockImplementation(function (
+      this: Map<unknown, unknown>,
+      key,
+      value
+    ) {
+      if (key === 'strm:stream-lock') locks.add(this);
+      return set.call(this, key, value);
+    });
+
+    let read = async (): ReturnType<
+      Parameters<typeof createFakeDrizzle>[0]
+    > => [];
+    const streamer = createStreamer(
+      fakePool,
+      createFakeDrizzle(() => read())
+    );
+    try {
+      const stream = await streamer.streams.get('run_1', 'stream-lock');
+      await vi.waitFor(() => expect(onNotification).toBeDefined());
+      const notified = vi.fn(rows);
+      read = notified;
+      onNotification?.({
+        channel: 'workflow_event_chunk',
+        payload: JSON.stringify({
+          streamId: 'stream-lock',
+          chunkId: 'chnk_00000000000000000000000001',
+        }),
+      });
+      await vi.waitFor(() => expect(notified).toHaveBeenCalledOnce());
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(locks.size).toBe(1);
+      expect([...locks][0].size).toBe(0);
+      await stream.cancel();
+    } finally {
+      await streamer.close();
+    }
+  });
+
   it('detaches and fails pending readers when the streamer is closed', async () => {
     // No EOF chunk: readers stay open, tailing live events.
     const drizzle = createFakeDrizzle(async () => [
