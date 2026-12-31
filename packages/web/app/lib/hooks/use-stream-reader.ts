@@ -87,6 +87,16 @@ function hasSameImageBytes(previous: StreamChunk[], next: StreamChunk[]) {
   );
 }
 
+/** Puts the first new line in place of the unfinished one shown last. */
+function continueLine(shown: StreamChunk[], next: StreamChunk[]) {
+  const last = shown[shown.length - 1];
+  if (!last) return next;
+  const [line, ...rest] = next;
+  // Keep the array when nothing was added, so the list isn't rendered again.
+  if (rest.length === 0 && line.value === last.value) return shown;
+  return [...shown.slice(0, -1), { ...line, id: last.id }, ...rest];
+}
+
 export function useStreamReader(
   env: EnvMap,
   streamId: string | null,
@@ -222,6 +232,11 @@ export function useStreamReader(
           encrypted: false;
           image: boolean;
           frameCount: number;
+          /**
+           * The last line of legacy text has no line break yet, so more text
+           * can follow. The next response has to return it again.
+           */
+          lineOpen: boolean;
           cursor: string | null;
           done: boolean;
         }
@@ -240,6 +255,7 @@ export function useStreamReader(
       let buffer = new Uint8Array(0);
       let encoding: StreamEncoding | null = null;
       let textRemainder = '';
+      let lineOpen = false;
       // Image reads are joined once at the end: growing one buffer per read
       // copies the image repeatedly and stalls large previews.
       const imageParts: Uint8Array[] = [];
@@ -280,6 +296,11 @@ export function useStreamReader(
             }
           } else if (encoding === 'legacy') {
             textRemainder += decoder.decode();
+            lineOpen =
+              !streamResponse.done &&
+              textRemainder
+                .slice(textRemainder.lastIndexOf('\n') + 1)
+                .trim() !== '';
             for (const line of textRemainder.split('\n')) {
               const trimmed = line.trim();
               if (!trimmed) continue;
@@ -391,7 +412,9 @@ export function useStreamReader(
       return {
         encrypted: false,
         image: isImageStream,
-        frameCount: frameIndex,
+        // Not the open line: the next read has to parse it again.
+        frameCount: lineOpen ? frameIndex - 1 : frameIndex,
+        lineOpen,
         cursor: encoding === null ? null : streamResponse.cursor,
         done: streamResponse.done,
       };
@@ -418,6 +441,7 @@ export function useStreamReader(
         }
 
         frameCountRef.current = result.frameCount;
+        let lineOpen = result.lineOpen;
         serverCursorRef.current = result.cursor;
 
         if (!mounted || abortController.signal.aborted) return;
@@ -442,6 +466,8 @@ export function useStreamReader(
                 skipFrames: frameCountRef.current,
               });
               if (!pollResult.encrypted) {
+                const continuesLine = lineOpen;
+                lineOpen = pollResult.lineOpen;
                 frameCountRef.current = pollResult.frameCount;
                 if (pollResult.cursor) {
                   serverCursorRef.current = pollResult.cursor;
@@ -452,6 +478,7 @@ export function useStreamReader(
                   // Keep the current preview when an open image stream has
                   // no new bytes, so it isn't reloaded on every poll.
                   setChunks((prev) => {
+                    if (continuesLine) return continueLine(prev, newChunks);
                     if (!pollResult.image) return [...prev, ...newChunks];
                     return hasSameImageBytes(prev, newChunks)
                       ? prev
