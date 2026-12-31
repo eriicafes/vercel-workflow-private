@@ -407,6 +407,114 @@ export const pinBaselinesAcrossFullRebuild = async ({
   }
 };
 
+/**
+ * The files on disk that the last full rebuild did not reach.
+ *
+ * Discovery walks imports from the entrypoints, so the content of a file it
+ * never reached cannot change its result. Such a file can still matter just by
+ * existing: added next to `x/index.ts`, `x.ts` takes over `import './x'`. That
+ * makes "nothing imports this file" safe to rely on only while everything else
+ * discovery read is unchanged, which is what `isCurrent` tracks.
+ */
+export interface UnreachedFiles {
+  snapshots: Map<string, SourceSnapshot>;
+  /** State of the config files that steer module resolution. */
+  configSignature: string;
+  /** False once any other change was reported since that rebuild started. */
+  isCurrent: boolean;
+}
+
+/**
+ * Snapshot files the watcher has reported so far. Taken before a full rebuild
+ * starts, so every file in the result existed while discovery ran. The caller
+ * drops the ones the rebuild reached.
+ */
+export const captureUnreachedFiles = async ({
+  files,
+  isRelevant,
+  readConfigSignature,
+  readSnapshot,
+}: {
+  files: Iterable<string>;
+  isRelevant: (file: string) => boolean;
+  readConfigSignature: () => Promise<string>;
+  readSnapshot: (file: string) => Promise<SourceSnapshot>;
+}): Promise<UnreachedFiles> => {
+  const configSignature = await readConfigSignature();
+  const snapshots = new Map<string, SourceSnapshot>();
+  await Promise.all(
+    [...new Set(files)]
+      .filter((file) => !isRelevant(file))
+      .map(async (file) => {
+        try {
+          snapshots.set(file, await readSnapshot(file));
+        } catch {
+          // A deleted file did not take part in discovery.
+        }
+      })
+  );
+  return { snapshots, configSignature, isCurrent: true };
+};
+
+/**
+ * Whether every change is an edit to a file the last full rebuild did not
+ * reach. A full rebuild makes the watcher forget those files, so one that
+ * existed all along can be reported as added.
+ */
+export const hasOnlyUnreachedFiles = (
+  { addedFiles, modifiedFiles, removedFiles }: FileChanges,
+  { snapshots }: UnreachedFiles
+) =>
+  removedFiles.length === 0 &&
+  [...addedFiles, ...modifiedFiles].every((file) => snapshots.has(file));
+
+/**
+ * Whether a batch only edited files the last full rebuild did not reach, with
+ * nothing else changed since. Another full rebuild would then discover what
+ * that one did. The imports and definitions of each file must be unchanged
+ * too, so an edit to those is still classified as if the file could matter.
+ */
+export const onlyUnreachedFilesChanged = async ({
+  fileChanges,
+  readConfigSignature,
+  readSnapshot,
+  unreachedFiles,
+}: {
+  fileChanges: FileChanges;
+  readConfigSignature: () => Promise<string>;
+  readSnapshot: (file: string) => Promise<SourceSnapshot>;
+  unreachedFiles: UnreachedFiles;
+}): Promise<boolean> => {
+  if (
+    !unreachedFiles.isCurrent ||
+    !hasOnlyUnreachedFiles(fileChanges, unreachedFiles)
+  ) {
+    return false;
+  }
+  for (const file of [
+    ...fileChanges.addedFiles,
+    ...fileChanges.modifiedFiles,
+  ]) {
+    const previousSnapshot = unreachedFiles.snapshots.get(file);
+    try {
+      if (
+        !previousSnapshot ||
+        didSourceSnapshotChange(previousSnapshot, await readSnapshot(file))
+      ) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  const configSignature = await readConfigSignature();
+  // Read again: another change may have been reported in the meantime.
+  return (
+    configSignature === unreachedFiles.configSignature &&
+    unreachedFiles.isCurrent
+  );
+};
+
 const didSourceSnapshotChange = (
   previousSnapshot: SourceSnapshot,
   nextSnapshot: SourceSnapshot
