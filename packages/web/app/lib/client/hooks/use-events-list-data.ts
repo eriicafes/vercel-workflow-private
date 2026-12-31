@@ -21,7 +21,13 @@ import {
 import type { EnvMap } from '~/lib/types';
 import { useInfiniteList } from './use-infinite-list';
 
-const PAGE_SIZE = 100;
+/** Small, so the first rows show up fast. */
+const INITIAL_PAGE_SIZE = 100;
+/**
+ * Follow-up pages are read one after another, so their size sets how many
+ * round trips a long run takes. 1000 is the most a World accepts.
+ */
+const LOAD_MORE_PAGE_SIZE = 1000;
 /**
  * Max pages when fetching correlation ID search results (100 events/page).
  *
@@ -73,7 +79,7 @@ export function useEventsListData(
         fetchEvents(env, runId, {
           cursor,
           sortOrder,
-          limit: PAGE_SIZE,
+          limit: cursor ? LOAD_MORE_PAGE_SIZE : INITIAL_PAGE_SIZE,
           withData: false,
         })
       ),

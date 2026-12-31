@@ -190,7 +190,7 @@ describe('useEventsListData', () => {
     expect(fetchEvents).toHaveBeenLastCalledWith(env, 'run-1', {
       cursor: 'reread-cursor-1',
       sortOrder: 'asc',
-      limit: 100,
+      limit: 1000,
       withData: false,
     });
   });
