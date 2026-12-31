@@ -24,13 +24,17 @@ import {
 } from './route-prefix.js';
 import { createWatchIgnorePredicate } from './watch-ignore.js';
 import {
+  captureUnreachedFiles,
   classifyRebuild,
   createSourceSnapshot,
   type FileChanges,
   getRelevantFiles,
+  hasOnlyUnreachedFiles,
+  onlyUnreachedFilesChanged,
   pinBaselinesAcrossFullRebuild,
   replaceSourceSnapshots,
   type SourceSnapshot,
+  type UnreachedFiles,
 } from './watch-rebuild.js';
 import {
   createWatchScope,
@@ -646,6 +650,32 @@ export async function getNextBuilderEager(
           rememberKnownFile = nextKnown.addKnownFile;
         };
 
+        // `paths` and installed packages decide what an import resolves to, and
+        // neither is watched. A config the tsconfig extends is not covered.
+        const configFiles = [
+          tsconfigPath,
+          join(this.config.workingDir, 'package.json'),
+        ].filter((file) => file !== undefined);
+        const readConfigSignature = async () => {
+          const signatures = await Promise.all(
+            configFiles.map(async (file) => {
+              try {
+                const { mtimeMs, size } = await stat(file);
+                return `${mtimeMs}:${size}`;
+              } catch {
+                return '';
+              }
+            })
+          );
+          return signatures.join('\n');
+        };
+
+        let unreachedFiles: UnreachedFiles = {
+          snapshots: new Map(),
+          configSignature: '',
+          isCurrent: false,
+        };
+
         const processFileChanges = async (fileChanges: FileChanges) => {
           if (!hasFileChanges(fileChanges)) {
             return;
@@ -665,6 +695,20 @@ export async function getNextBuilderEager(
             readSnapshot: readSourceSnapshot,
             sourceSnapshots,
           });
+          const canSkipRediscovery = await onlyUnreachedFilesChanged({
+            fileChanges,
+            readConfigSignature,
+            readSnapshot: readSourceSnapshot,
+            unreachedFiles,
+          });
+          unreachedFiles.isCurrent = canSkipRediscovery;
+          if (decision.kind === 'full' && canSkipRediscovery) {
+            logDevHmr('workflow dev hmr: skip');
+            // Forget the same files a rebuild would, so that later batches are
+            // sorted into added and modified as if it had run.
+            refreshKnownFiles();
+            return;
+          }
           if (decision.kind === 'none') {
             logDevHmr('workflow dev hmr: skip');
             for (const [file, snapshot] of decision.snapshots || []) {
@@ -675,13 +719,25 @@ export async function getNextBuilderEager(
           if (decision.kind === 'full') {
             logDevHmr('workflow dev hmr: full rediscovery');
             try {
+              // Replaced before the rebuild reads anything, so a change that is
+              // reported while it runs already marks these as outdated.
+              unreachedFiles = await captureUnreachedFiles({
+                files: [...knownFiles, ...unreachedFiles.snapshots.keys()],
+                isRelevant: (file) => sourceSnapshots.has(file),
+                readConfigSignature,
+                readSnapshot: readSourceSnapshot,
+              });
               await fullRebuild();
               failedRebuildUnresolvedImports = new Set();
               refreshKnownFiles();
+              for (const file of knownFiles) {
+                unreachedFiles.snapshots.delete(file);
+              }
               // Rediscovery is what moves files in and out of the graph, so the
               // watch set is only correct once it follows.
               applyWatchScope(batchStartedAt);
             } catch (error) {
+              unreachedFiles.isCurrent = false;
               // Discovery runs before the bundle and records where every
               // unresolved import was expected; it is cached for these input
               // files, so reading it back here does not walk the graph again.
@@ -724,6 +780,11 @@ export async function getNextBuilderEager(
         let flushTimer: ReturnType<typeof setTimeout> | undefined;
 
         const scheduleFileChanges = (fileChanges: FileChanges) => {
+          // Not left to the batch: one queued ahead of it would skip a rebuild
+          // that also picks up this change.
+          if (!hasOnlyUnreachedFiles(fileChanges, unreachedFiles)) {
+            unreachedFiles.isCurrent = false;
+          }
           pendingFileChanges = mergeFileChanges(
             pendingFileChanges,
             fileChanges
