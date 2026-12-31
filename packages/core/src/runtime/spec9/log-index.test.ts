@@ -57,6 +57,12 @@ describe('EventLogIndex', () => {
         expect(index.maxSlot()).toBe(maxEventSlot(reference));
         expect(index.slotGap()).toEqual(findEventSlotGap(reference));
         expect(index.covers(events)).toBe(true);
+        for (let slot = 1; slot <= top + 8; slot++) {
+          const { eventId } = at(slot);
+          expect(index.has(eventId)).toBe(
+            reference.some((event) => event.eventId === eventId)
+          );
+        }
       }
     }
   });
