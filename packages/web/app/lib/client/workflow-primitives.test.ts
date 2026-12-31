@@ -149,14 +149,18 @@ describe('pollResource', () => {
     };
   }
 
-  it('returns false when no new items', async () => {
-    const opts = makeOpts();
+  it('reports no new items when the page is empty', async () => {
+    const opts = makeOpts({ cursor: 'c0' });
     const result = await pollResource(opts);
-    expect(result).toBe(false);
+    expect(result).toEqual({
+      foundNewItems: false,
+      cursor: 'c0',
+      hasMore: false,
+    });
     expect(opts.setItems).not.toHaveBeenCalled();
   });
 
-  it('returns true and calls setItems when new items found', async () => {
+  it('reports new items and calls setItems when new items found', async () => {
     const opts = makeOpts({
       fetchFn: vi.fn().mockResolvedValue({
         error: null,
@@ -169,18 +173,19 @@ describe('pollResource', () => {
     });
 
     const result = await pollResource(opts);
-    expect(result).toBe(true);
+    expect(result.foundNewItems).toBe(true);
     expect(opts.setItems).toHaveBeenCalledTimes(1);
   });
 
-  it('calls setError and returns false on error', async () => {
+  it('calls setError and reports no new items on error', async () => {
     const error = new WorkflowWebAPIError('fail', { layer: 'API' });
     const opts = makeOpts({
       fetchFn: vi.fn().mockResolvedValue({ error, result: null }),
     });
 
     const result = await pollResource(opts);
-    expect(result).toBe(false);
+    expect(result.foundNewItems).toBe(false);
+    expect(result.hasMore).toBeUndefined();
     expect(opts.setError).toHaveBeenCalledWith(error);
   });
 
@@ -256,5 +261,91 @@ describe('pollResource', () => {
     });
 
     expect(currentItems).toEqual([{ id: '1', value: 'transformed' }]);
+  });
+
+  describe('with more than one page', () => {
+    /** Serves ids in pages of two. The cursor is the last id of a page. */
+    function makePagedOpts(ids: number[]) {
+      const items: { id: number }[] = [];
+      const opts = makeOpts({
+        fetchFn: vi.fn(async (cursor?: string) => {
+          const rest = ids.filter((id) => id > Number(cursor ?? 0));
+          const data = rest.slice(0, 2).map((id) => ({ id }));
+          return {
+            error: null,
+            result: {
+              data,
+              cursor: data.length
+                ? String(data[data.length - 1].id)
+                : undefined,
+              hasMore: rest.length > 2,
+            },
+          };
+        }),
+        setItems: (updater: (prev: any[]) => any[]) => {
+          items.splice(0, items.length, ...updater(items));
+        },
+      });
+      return { opts, items };
+    }
+
+    it('reads one page unless told otherwise', async () => {
+      const { opts, items } = makePagedOpts([1, 2, 3, 4, 5]);
+      const result = await pollResource(opts);
+      expect(items.map((i) => i.id)).toEqual([1, 2]);
+      expect(result).toEqual({
+        foundNewItems: true,
+        cursor: '2',
+        hasMore: true,
+      });
+    });
+
+    it('reads on from the cursor until there is nothing more', async () => {
+      const { opts, items } = makePagedOpts([1, 2, 3, 4, 5]);
+      const result = await pollResource({ ...opts, cursor: '1', maxPages: 10 });
+      expect(items.map((i) => i.id)).toEqual([2, 3, 4, 5]);
+      expect(opts.fetchFn).toHaveBeenCalledTimes(2);
+      expect(result).toEqual({
+        foundNewItems: true,
+        cursor: '5',
+        hasMore: false,
+      });
+    });
+
+    it('stops at maxPages and says that more follow', async () => {
+      const { opts, items } = makePagedOpts([1, 2, 3, 4, 5]);
+      const result = await pollResource({ ...opts, maxPages: 2 });
+      expect(items.map((i) => i.id)).toEqual([1, 2, 3, 4]);
+      expect(result).toEqual({
+        foundNewItems: true,
+        cursor: '4',
+        hasMore: true,
+      });
+    });
+
+    it('keeps the pages before one that fails', async () => {
+      const { opts, items } = makePagedOpts([1, 2, 3, 4, 5]);
+      const error = new WorkflowWebAPIError('fail', { layer: 'API' });
+      let calls = 0;
+      const fetchFn = async (cursor?: string) =>
+        ++calls === 2 ? { error, result: null } : opts.fetchFn(cursor);
+      const result = await pollResource({ ...opts, fetchFn, maxPages: 10 });
+      expect(items.map((i) => i.id)).toEqual([1, 2]);
+      expect(opts.setCursor).toHaveBeenLastCalledWith('2');
+      expect(opts.setError).toHaveBeenCalledWith(error);
+      expect(result).toEqual({
+        foundNewItems: true,
+        cursor: '2',
+        hasMore: undefined,
+      });
+    });
+
+    it('drops a page that arrives once stale, and reads no more', async () => {
+      const { opts, items } = makePagedOpts([1, 2, 3, 4, 5]);
+      const isStale = vi.fn().mockReturnValueOnce(false).mockReturnValue(true);
+      await pollResource({ ...opts, maxPages: 10, isStale });
+      expect(items.map((i) => i.id)).toEqual([1, 2]);
+      expect(opts.fetchFn).toHaveBeenCalledTimes(2);
+    });
   });
 });

@@ -1,5 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useWorkflowTraceViewerData } from './use-trace-viewer';
 
 vi.mock('@workflow/web-shared', () => ({
@@ -335,5 +335,279 @@ describe('useWorkflowTraceViewerData', () => {
     await waitFor(() => {
       expect(result.current.isLoadingMoreTraceData).toBe(false);
     });
+  });
+});
+
+// Mirrors LIVE_UPDATE_INTERVAL_MS in use-trace-viewer.ts.
+const POLL_MS = 5000;
+
+/**
+ * A World whose run grows between polls. Pages are served from `log` as a
+ * World serves them: strictly after the cursor, which names the last event of
+ * a page, and which an empty page leaves out.
+ */
+function liveWorld(initialEvents: number) {
+  const world = {
+    log: makeEvents(0, initialEvents) as { eventId: string }[],
+    completed: false,
+    grow(count: number) {
+      world.log.push(...makeEvents(world.log.length, count));
+    },
+    /** Set to intercept a page read; return undefined to serve it as usual. */
+    onPage: undefined as undefined | (() => unknown),
+  };
+  vi.mocked(fetchRun).mockImplementation(async () => ({
+    success: true,
+    data: {
+      ...WORKFLOW_RUN,
+      ...(world.completed
+        ? { status: 'completed', completedAt: new Date() }
+        : {}),
+    } as WorkflowRun,
+  }));
+  vi.mocked(fetchEvents).mockImplementation(async (_env, _runId, opts) => {
+    const { cursor, limit = 1000, withData } = opts;
+    if (withData) return eventsPage([], { hasMore: false }) as any;
+    const intercepted = await world.onPage?.();
+    if (intercepted) return intercepted as any;
+    const from = cursor
+      ? world.log.findIndex((e) => e.eventId === cursor) + 1
+      : 0;
+    const data = world.log.slice(from, from + limit);
+    return eventsPage(data, {
+      cursor: data.at(-1)?.eventId,
+      hasMore: from + limit < world.log.length,
+    }) as any;
+  });
+  return world;
+}
+
+describe('useWorkflowTraceViewerData live polling', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const advance = (ms: number) =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(ms);
+    });
+
+  async function open() {
+    const view = renderHook(
+      ({ runId }) => useWorkflowTraceViewerData(env, runId, { live: true }),
+      { initialProps: { runId: 'run-1' } }
+    );
+    await advance(0);
+    return view;
+  }
+
+  /** Event ids shown, checked to be the first `count` of the log in order. */
+  function expectShown(
+    view: Awaited<ReturnType<typeof open>>,
+    world: ReturnType<typeof liveWorld>,
+    count = world.log.length
+  ) {
+    expect(view.result.current.events.map((e) => e.eventId)).toEqual(
+      world.log.slice(0, count).map((e) => e.eventId)
+    );
+  }
+
+  it('goes on from the end of the first page instead of from the start', async () => {
+    const world = liveWorld(480);
+    const view = await open();
+    world.grow(5);
+    await advance(POLL_MS);
+
+    expectShown(view, world);
+    expect(fetchEvents).toHaveBeenLastCalledWith(
+      env,
+      'run-1',
+      expect.objectContaining({ cursor: 'evt-479' })
+    );
+  });
+
+  it('reads every new page in one poll', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.grow(2500);
+    await advance(POLL_MS);
+
+    expectShown(view, world);
+    expect(view.result.current.hasMoreTraceData).toBe(false);
+  });
+
+  it('bounds one poll and goes on in the next, also once completed', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.grow(12_000);
+    world.completed = true;
+    await advance(POLL_MS);
+    expectShown(view, world, 10_010);
+
+    await advance(POLL_MS);
+    expectShown(view, world);
+
+    const calls = vi.mocked(fetchEvents).mock.calls.length;
+    await advance(POLL_MS * 3);
+    expect(fetchEvents).toHaveBeenCalledTimes(calls);
+  });
+
+  it('shows the last events of a run that completed between polls, then stops', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.grow(300);
+    world.completed = true;
+    await advance(POLL_MS);
+
+    expect(view.result.current.run.status).toBe('completed');
+    expectShown(view, world);
+
+    const calls = vi.mocked(fetchEvents).mock.calls.length;
+    await advance(POLL_MS * 3);
+    expect(fetchEvents).toHaveBeenCalledTimes(calls);
+  });
+
+  it('reads events written while the poll that saw the completion was reading', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.completed = true;
+    // The run answers as completed; its last events land just after the page
+    // read alongside it was taken.
+    world.onPage = () => {
+      world.onPage = undefined;
+      const page = eventsPage([], { hasMore: false });
+      world.grow(3);
+      return page;
+    };
+    await advance(POLL_MS);
+    expectShown(view, world);
+  });
+
+  it('retries the end of a completed run when reading it failed midway', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.grow(2500);
+    world.completed = true;
+    let pages = 0;
+    world.onPage = () => {
+      pages++;
+      if (pages === 2) {
+        return {
+          success: false,
+          error: { message: 'connection lost', layer: 'API' },
+        };
+      }
+    };
+    await advance(POLL_MS);
+    expectShown(view, world, 1010);
+    expect(view.result.current.error?.message).toBe('connection lost');
+
+    await advance(POLL_MS);
+    expectShown(view, world);
+    expect(view.result.current.error).toBeNull();
+  });
+
+  it('does not run through history the user has not loaded', async () => {
+    const world = liveWorld(5000);
+    const view = await open();
+    expectShown(view, world, 500);
+
+    await advance(POLL_MS);
+    // One page of 100, however much history there is.
+    expectShown(view, world, 600);
+    expect(view.result.current.hasMoreTraceData).toBe(true);
+
+    world.completed = true;
+    await advance(POLL_MS);
+    expectShown(view, world, 700);
+    await advance(POLL_MS * 5);
+    expectShown(view, world, 700);
+    expect(view.result.current.hasMoreTraceData).toBe(true);
+  });
+
+  it('follows the log once the user has loaded its history', async () => {
+    const world = liveWorld(550);
+    const view = await open();
+    expectShown(view, world, 500);
+    await act(() => view.result.current.loadMoreTraceData());
+    expectShown(view, world);
+
+    world.grow(2500);
+    await advance(POLL_MS);
+    expectShown(view, world);
+  });
+
+  it('recovers from a first page that failed, without running through history', async () => {
+    const world = liveWorld(5000);
+    world.onPage = () => {
+      world.onPage = undefined;
+      return { success: false, error: { message: 'down', layer: 'API' } };
+    };
+    const view = await open();
+    expectShown(view, world, 0);
+
+    await advance(POLL_MS);
+    // As on a normal open: filled up to the first 500, the rest on scroll.
+    expect(view.result.current.events.length).toBeGreaterThanOrEqual(500);
+    expect(view.result.current.events.length).toBeLessThan(1500);
+    expect(view.result.current.hasMoreTraceData).toBe(true);
+  });
+
+  it('does not start a poll while one is in flight', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    const pending = deferred<undefined>();
+    world.grow(5);
+    world.onPage = () => pending.promise;
+    const before = pageFetchCount();
+    await advance(POLL_MS * 4);
+    expect(pageFetchCount()).toBe(before + 1);
+
+    world.onPage = undefined;
+    await act(async () => pending.resolve(undefined));
+    expectShown(view, world);
+    world.grow(5);
+    await advance(POLL_MS);
+    expectShown(view, world);
+  });
+
+  it('stops reading when unmounted in the middle of a poll', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    world.grow(5000);
+    const pending = deferred<undefined>();
+    world.onPage = () => pending.promise;
+    await advance(POLL_MS);
+    const before = pageFetchCount();
+
+    view.unmount();
+    world.onPage = undefined;
+    await act(async () => pending.resolve(undefined));
+    await advance(POLL_MS * 3);
+    expect(pageFetchCount()).toBe(before);
+  });
+
+  it('drops a page of the previous run when another run is opened', async () => {
+    const world = liveWorld(10);
+    const view = await open();
+    const pending = deferred<undefined>();
+    world.onPage = () => pending.promise;
+    await advance(POLL_MS);
+
+    world.onPage = undefined;
+    world.log = makeEvents(9000, 3);
+    view.rerender({ runId: 'run-2' });
+    await advance(0);
+    world.log.push(...makeEvents(9003, 1));
+    await act(async () => pending.resolve(undefined));
+    expectShown(view, world, 3);
+
+    await advance(POLL_MS);
+    expectShown(view, world);
   });
 });
