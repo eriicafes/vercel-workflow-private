@@ -1,5 +1,5 @@
 import { webcrypto } from 'node:crypto';
-import { cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { importKey } from '@workflow/core/encryption';
 import {
   deriveRunPayloadKeys,
@@ -245,6 +245,83 @@ describe('useStreamReader status', () => {
     if (id !== undefined) expect(result.current.chunks[0].id).toBe(id);
     expect(vi.mocked(readStream).mock.calls[1][4]).toBeUndefined();
     expect(result.current.isLive).toBe(false);
+  });
+
+  describe('when the run ends', () => {
+    let stored: string;
+    let closed: boolean;
+
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      stored = 'the first line\n';
+      closed = false;
+      vi.mocked(readStream).mockImplementation(async () => {
+        const text = stored;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        return {
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(text));
+              controller.close();
+            },
+          }),
+          cursor: null,
+          done: closed,
+        };
+      });
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    const render = () =>
+      renderHook(
+        ({ status }: { status: 'running' | 'completed' }) =>
+          useStreamReader(env, 'legacy', 'run-1', null, status),
+        { initialProps: { status: 'running' } }
+      );
+    const shown = (view: ReturnType<typeof render>) =>
+      view.result.current.chunks.map(({ value }) => value);
+
+    it('shows what was written since the last poll, then stops', async () => {
+      const view = render();
+      await waitFor(() => expect(shown(view)).toEqual(['the first line']));
+
+      stored += 'last line\n';
+      view.rerender({ status: 'completed' });
+      await waitFor(() =>
+        expect(shown(view)).toEqual(['the first line', 'last line'])
+      );
+      await waitFor(() => expect(view.result.current.isLive).toBe(false));
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(readStream).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ['the first read', 1, 50],
+      ['a poll', 2, 3150],
+    ])('reads once more when it ends during %s', async (_, reads, endsAt) => {
+      const view = render();
+      await act(() => vi.advanceTimersByTimeAsync(endsAt));
+      expect(readStream).toHaveBeenCalledTimes(reads);
+
+      stored += 'last line\n';
+      view.rerender({ status: 'completed' });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(shown(view)).toEqual(['the first line', 'last line']);
+      expect(view.result.current.isLive).toBe(false);
+      expect(readStream).toHaveBeenCalledTimes(reads + 1);
+    });
+
+    it('does not read again once the stream is closed', async () => {
+      closed = true;
+      const view = render();
+      await waitFor(() => expect(shown(view)).toEqual(['the first line']));
+      view.rerender({ status: 'completed' });
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(readStream).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('keeps the current image when a poll returns the same bytes', async () => {
