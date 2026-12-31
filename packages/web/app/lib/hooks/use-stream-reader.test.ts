@@ -1,5 +1,5 @@
 import { webcrypto } from 'node:crypto';
-import { cleanup, renderHook, waitFor } from '@testing-library/react';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { importKey } from '@workflow/core/encryption';
 import {
   deriveRunPayloadKeys,
@@ -245,6 +245,75 @@ describe('useStreamReader status', () => {
     if (id !== undefined) expect(result.current.chunks[0].id).toBe(id);
     expect(vi.mocked(readStream).mock.calls[1][4]).toBeUndefined();
     expect(result.current.isLive).toBe(false);
+  });
+
+  describe('legacy text whose last line is unfinished', () => {
+    /** Serves each text in turn, as one poll after another would read it. */
+    async function readTexts(texts: string[], done = true) {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      let read = 0;
+      vi.mocked(readStream).mockImplementation(async () => {
+        const text = texts[Math.min(read++, texts.length - 1)];
+        return {
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(text));
+              controller.close();
+            },
+          }),
+          cursor: null,
+          done: done && read >= texts.length,
+        };
+      });
+      const { result } = renderHook(() =>
+        useStreamReader(env, 'legacy', 'run-1', null, 'running')
+      );
+      await waitFor(() => expect(result.current.isInitialLoading).toBe(false));
+      const shown = [result.current.chunks];
+      for (let i = 1; i < texts.length; i++) {
+        await act(() => vi.advanceTimersByTimeAsync(3000));
+        await waitFor(() => expect(readStream).toHaveBeenCalledTimes(i + 1));
+        await act(() => vi.advanceTimersByTimeAsync(0));
+        shown.push(result.current.chunks);
+      }
+      return shown;
+    }
+    const values = (chunks: { value: unknown }[]) =>
+      chunks.map(({ value }) => value);
+
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('shows text added to the line, in place', async () => {
+      const shown = await readTexts([
+        'first line\nHel',
+        'first line\nHello wor',
+        'first line\nHello world\nnext line',
+      ]);
+      expect(shown.map(values)).toEqual([
+        ['first line', 'Hel'],
+        ['first line', 'Hello wor'],
+        ['first line', 'Hello world', 'next line'],
+      ]);
+      expect(shown[2][1].id).toBe(shown[0][1].id);
+    });
+
+    it('does not repeat a line that only got its line break', async () => {
+      const shown = await readTexts([
+        'first line\nsecond',
+        'first line\nsecond\n',
+        'first line\nsecond\nthird\n',
+      ]);
+      expect(values(shown[1])).toEqual(['first line', 'second']);
+      expect(values(shown[2])).toEqual(['first line', 'second', 'third']);
+    });
+
+    it('keeps the current lines when nothing was added', async () => {
+      const text = 'first line\nsecond';
+      const shown = await readTexts([text, text, text], false);
+      expect(shown[2]).toBe(shown[0]);
+    });
   });
 
   it('keeps the current image when a poll returns the same bytes', async () => {
