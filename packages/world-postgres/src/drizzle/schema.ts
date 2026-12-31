@@ -230,8 +230,10 @@ export const runs = schema.table(
     }
   >,
   (tb) => [
-    index().on(tb.workflowName),
-    index().on(tb.status),
+    // The id after the filter column, the order `runs.list` pages in
+    // (migration 0039).
+    index().on(tb.workflowName, tb.runId),
+    index().on(tb.status, tb.runId),
     // The retention sweep's scans (`retention-sweep.ts`, migration 0035).
     index('workflow_runs_retention_idx')
       .on(tb.completedAt)
@@ -461,7 +463,11 @@ export const steps = schema.table(
       'output' | 'input' | 'error'
     >
   >,
-  (tb) => [index().on(tb.runId), index().on(tb.status)]
+  (tb) => [
+    // `steps.list` pages one run's steps by id (migration 0039).
+    index().on(tb.runId, tb.stepId),
+    index().on(tb.status),
+  ]
 );
 
 export const hooks = schema.table(

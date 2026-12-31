@@ -535,18 +535,27 @@ if (process.platform === 'win32') {
 
         // Only the partial index whose predicate reads `responded_at` is
         // rebuilt; tables and every other index keep their storage. Later
-        // migrations only add relations.
+        // migrations only add relations, except 0039, which replaces the
+        // single-column indexes on `workflow_runs` and `workflow_steps`.
         const after = await storageFiles(pool);
         expect(Object.keys(after).filter((name) => !(name in before))).toEqual([
           'workflow_hooks_token_claim_unique',
           'workflow_runs_data_retention_idx',
+          'workflow_runs_name_id_index',
           'workflow_runs_retention_idx',
+          'workflow_runs_status_id_index',
+          'workflow_steps_run_id_step_id_index',
         ]);
-        expect(Object.keys(after)).toEqual(
-          expect.arrayContaining(Object.keys(before))
-        );
+        const replaced = Object.keys(before).filter((name) => !(name in after));
+        expect(replaced).toEqual([
+          'workflow_runs_name_index',
+          'workflow_runs_status_index',
+          'workflow_steps_run_id_index',
+        ]);
         expect(
-          Object.keys(before).filter((name) => after[name] !== before[name])
+          Object.keys(before).filter(
+            (name) => name in after && after[name] !== before[name]
+          )
         ).toEqual(['workflow_invocations_pending']);
         await expectRepaired(pool, legacy);
       }, 60_000);
