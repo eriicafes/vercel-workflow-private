@@ -19,6 +19,7 @@ export interface StreamChunk {
 }
 
 const FRAME_HEADER_SIZE = 4;
+const MAX_FRAME_SIZE = 10 * 1024 * 1024;
 const ENCRYPTED_PLACEHOLDER = '[Encrypted]';
 const POLL_INTERVAL_MS = 3000;
 
@@ -57,7 +58,7 @@ function detectEncoding(data: Uint8Array, streamId: string): StreamEncoding {
   }
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const len = view.getUint32(0, false);
-  if (len > 0 && len <= 10 * 1024 * 1024) return 'framed';
+  if (len > 0 && len <= MAX_FRAME_SIZE) return 'framed';
   return 'legacy';
 }
 
@@ -72,6 +73,26 @@ function concatBytes(parts: Uint8Array[]): Uint8Array {
     offset += part.length;
   }
   return joined;
+}
+
+/** Counts the frames, or the lines of legacy text, that `data` parses into. */
+function countFrames(data: Uint8Array, encoding: StreamEncoding): number {
+  if (encoding === 'legacy') {
+    const lines = new TextDecoder().decode(data).split('\n');
+    return lines.filter((line) => line.trim()).length;
+  }
+  if (encoding !== 'framed') return data.length > 0 ? 1 : 0;
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  let count = 0;
+  let offset = 0;
+  while (offset + FRAME_HEADER_SIZE <= data.length) {
+    const frameLength = view.getUint32(offset, false);
+    if (frameLength === 0 || frameLength > MAX_FRAME_SIZE) break;
+    offset += FRAME_HEADER_SIZE + frameLength;
+    if (offset > data.length) break;
+    count++;
+  }
+  return count;
 }
 
 function hasSameImageBytes(previous: StreamChunk[], next: StreamChunk[]) {
@@ -102,7 +123,7 @@ export function useStreamReader(
   const [error, setError] = useState<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const chunkIdRef = useRef(0);
-  const frameCountRef = useRef(0);
+  const overlapFramesRef = useRef(0);
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const runStatusRef = useRef(runStatus);
   runStatusRef.current = runStatus;
@@ -133,7 +154,7 @@ export function useStreamReader(
         const innerLen = innerView.getUint32(0, false);
         if (
           innerLen > 0 &&
-          innerLen <= 10 * 1024 * 1024 &&
+          innerLen <= MAX_FRAME_SIZE &&
           innerLen === frameData.length - FRAME_HEADER_SIZE
         ) {
           frameData = frameData.slice(FRAME_HEADER_SIZE);
@@ -173,7 +194,7 @@ export function useStreamReader(
     setIsLive(false);
     setIsInitialLoading(Boolean(streamId && runId));
     chunkIdRef.current = 0;
-    frameCountRef.current = 0;
+    overlapFramesRef.current = 0;
     serverCursorRef.current = null;
 
     if (pollTimerRef.current) {
@@ -189,6 +210,7 @@ export function useStreamReader(
     let mounted = true;
     let isImageStream = false;
     let imageChunkId: number | undefined;
+    let streamEncoding: StreamEncoding | null = null;
     const abortController = new AbortController();
     abortControllerRef.current = abortController;
 
@@ -209,8 +231,10 @@ export function useStreamReader(
      * Fetch stream data and parse frames.
      *
      * When `cursor` is provided, the server only returns chunks after that
-     * position (incremental fetch). `skipFrames` skips N frames from the
-     * response to handle the overlap from cursor-based pagination.
+     * position (incremental fetch). A response can start with data that was
+     * already returned, because its cursor is the start of the last page read.
+     * `skipFrames` skips that many frames, and `overlapFrames` is the number
+     * for the next request to skip.
      */
     const fetchAndParse = async (
       targetBuffer: StreamChunk[],
@@ -221,7 +245,7 @@ export function useStreamReader(
       | {
           encrypted: false;
           image: boolean;
-          frameCount: number;
+          overlapFrames: number;
           cursor: string | null;
           done: boolean;
         }
@@ -238,12 +262,16 @@ export function useStreamReader(
       const reader = streamResponse.body.getReader();
       const decoder = new TextDecoder();
       let buffer = new Uint8Array(0);
-      let encoding: StreamEncoding | null = null;
+      // The encoding shows at the start of a stream, not where a cursor points.
+      let encoding = options?.cursor && !isImageStream ? streamEncoding : null;
       let textRemainder = '';
       // Image reads are joined once at the end: growing one buffer per read
       // copies the image repeatedly and stalls large previews.
       const imageParts: Uint8Array[] = [];
       let frameIndex = 0;
+      const { cursorOffset } = streamResponse;
+      let received = 0;
+      const overlapParts: Uint8Array[] = [];
 
       const appendToBuffer = (data: Uint8Array) => {
         const newBuffer = new Uint8Array(buffer.length + data.length);
@@ -291,6 +319,15 @@ export function useStreamReader(
             textRemainder = '';
           }
           break;
+        }
+
+        received += value.length;
+        if (cursorOffset > 0 && received > cursorOffset) {
+          overlapParts.push(
+            value.subarray(
+              Math.max(0, value.length - (received - cursorOffset))
+            )
+          );
         }
 
         if (encoding === null) {
@@ -351,7 +388,7 @@ export function useStreamReader(
           );
           const frameLength = view.getUint32(0, false);
 
-          if (frameLength === 0 || frameLength > 10 * 1024 * 1024) {
+          if (frameLength === 0 || frameLength > MAX_FRAME_SIZE) {
             break;
           }
 
@@ -388,10 +425,14 @@ export function useStreamReader(
       }
 
       isImageStream ||= encoding === 'image';
+      streamEncoding = encoding;
       return {
         encrypted: false,
         image: isImageStream,
-        frameCount: frameIndex,
+        overlapFrames:
+          cursorOffset > 0 && encoding !== null && encoding !== 'image'
+            ? countFrames(concatBytes(overlapParts), encoding)
+            : frameIndex,
         cursor: encoding === null ? null : streamResponse.cursor,
         done: streamResponse.done,
       };
@@ -417,7 +458,7 @@ export function useStreamReader(
           return;
         }
 
-        frameCountRef.current = result.frameCount;
+        overlapFramesRef.current = result.overlapFrames;
         serverCursorRef.current = result.cursor;
 
         if (!mounted || abortController.signal.aborted) return;
@@ -439,10 +480,10 @@ export function useStreamReader(
               const newChunks: StreamChunk[] = [];
               const pollResult = await fetchAndParse(newChunks, cryptoKey, {
                 cursor: serverCursorRef.current,
-                skipFrames: frameCountRef.current,
+                skipFrames: overlapFramesRef.current,
               });
               if (!pollResult.encrypted) {
-                frameCountRef.current = pollResult.frameCount;
+                overlapFramesRef.current = pollResult.overlapFrames;
                 if (pollResult.cursor) {
                   serverCursorRef.current = pollResult.cursor;
                 }

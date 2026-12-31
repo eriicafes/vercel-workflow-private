@@ -1,5 +1,6 @@
 import { webcrypto } from 'node:crypto';
-import { cleanup, renderHook, waitFor } from '@testing-library/react';
+import { setTimeout as realDelay } from 'node:timers/promises';
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react';
 import { importKey } from '@workflow/core/encryption';
 import {
   deriveRunPayloadKeys,
@@ -65,6 +66,7 @@ function mockStreamResponse(payload: Uint8Array) {
       },
     }),
     cursor: null,
+    cursorOffset: 0,
     done: true,
   });
 }
@@ -83,6 +85,7 @@ function emptyStreamResponse(done: boolean): StreamResponse {
       },
     }),
     cursor: null,
+    cursorOffset: 0,
     done,
   };
 }
@@ -196,6 +199,7 @@ describe('useStreamReader status', () => {
         },
       }),
       cursor: null,
+      cursorOffset: 0,
       done: true,
     });
     const { result } = renderHook(() =>
@@ -222,6 +226,7 @@ describe('useStreamReader status', () => {
         },
       }),
       cursor: 'storage-cursor',
+      cursorOffset: 0,
       done,
     });
     vi.mocked(readStream)
@@ -259,6 +264,7 @@ describe('useStreamReader status', () => {
         },
       }),
       cursor: null,
+      cursorOffset: 0,
       done: false,
     }));
     const { result } = renderHook(() =>
@@ -290,6 +296,7 @@ describe('useStreamReader status', () => {
         },
       }),
       cursor: null,
+      cursorOffset: 0,
       done: true,
     });
     const { result } = renderHook(() =>
@@ -348,5 +355,141 @@ describe('useStreamReader status', () => {
       expect(result.current.isInitialLoading).toBe(false);
     });
     expect(result.current.isLive).toBe(false);
+  });
+});
+
+describe('useStreamReader polling a stream of several pages', () => {
+  const PAGE_SIZE = 4;
+  const text = (value: string) => new TextEncoder().encode(value);
+  const plainFrame = (value: number) =>
+    frame(
+      encodeWithFormatPrefix(
+        SerializationFormat.DEVALUE_V1,
+        Uint8Array.from(text(JSON.stringify([value])))
+      ) as Uint8Array
+    );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.stubGlobal('crypto', webcrypto);
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Answers like the stream route: every page from `cursor` in one body. */
+  function serveChunks(stored: Uint8Array[]) {
+    vi.mocked(readStream).mockImplementation(
+      async (_env, _streamId, _runId, _signal, cursor) => {
+        const start = Number(cursor ?? 0);
+        const parts = stored.slice(start);
+        const lastPage =
+          Math.floor(Math.max(0, parts.length - 1) / PAGE_SIZE) * PAGE_SIZE;
+        return {
+          body: new ReadableStream<Uint8Array>({
+            start(controller) {
+              const body = Uint8Array.from(parts.flatMap((p) => [...p]));
+              // Network reads line up with neither chunks nor pages.
+              for (let i = 0; i < body.length; i += 7)
+                controller.enqueue(body.slice(i, i + 7));
+              controller.close();
+            },
+          }),
+          cursor: lastPage > 0 ? String(start + lastPage) : (cursor ?? null),
+          cursorOffset: parts
+            .slice(0, lastPage)
+            .reduce((size, part) => size + part.length, 0),
+          done: false,
+        };
+      }
+    );
+  }
+
+  /** The values shown after a first read and one poll per later batch. */
+  async function readBatches(
+    batches: Uint8Array[][],
+    streamId = 'strm_test_user',
+    key?: Uint8Array
+  ) {
+    const stored = [...batches[0]];
+    serveChunks(stored);
+    const { result } = renderHook(() =>
+      useStreamReader(env, streamId, 'wrun_test', key, 'running')
+    );
+    // Each read ends by scheduling the next poll.
+    const readEnds = () =>
+      act(async () => {
+        while (vi.getTimerCount() === 0) await realDelay(1);
+      });
+    await readEnds();
+    for (const batch of batches.slice(1)) {
+      stored.push(...batch);
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      await readEnds();
+    }
+    expect(result.current.error).toBeNull();
+    return result.current.chunks.map(({ value }) => value);
+  }
+
+  it.each([
+    { name: 'more pages than one', sizes: [10, 3, 0, 2] },
+    { name: 'full pages', sizes: [8, 4, 4, 1] },
+    { name: 'a page boundary crossed by a poll', sizes: [3, 2, 9, 1, 1] },
+    { name: 'a single page', sizes: [1, 1, 1] },
+  ])('shows every frame once with $name', async ({ sizes }) => {
+    let next = 1;
+    const batches = sizes.map((size) =>
+      Array.from({ length: size }, () => plainFrame(next++))
+    );
+    expect(await readBatches(batches)).toEqual(
+      Array.from({ length: next - 1 }, (_, index) => index + 1)
+    );
+  });
+
+  it('shows every encrypted frame once', async () => {
+    const packets = await Promise.all(
+      Array.from({ length: 11 }, async () =>
+        frame(await encryptedPacket('symmetric'))
+      )
+    );
+    const values = await readBatches(
+      [packets.slice(0, 6), packets.slice(6, 9), packets.slice(9)],
+      'strm_test_user',
+      RUN_KEY
+    );
+    expect(values).toEqual(packets.map(() => ABORT_PACKET));
+  });
+
+  it('shows every legacy line once when lines and chunks differ', async () => {
+    const heart = text('\u2764');
+    // The second page starts inside a character, then inside a line.
+    const values = await readBatches([
+      [
+        text('one\ntwo\n'),
+        text('three\n'),
+        text('\n'),
+        Uint8Array.from([...text('love '), ...heart.slice(0, 1)]),
+        Uint8Array.from([...heart.slice(1), ...text(' you\nfive\n')]),
+      ],
+      [text('six\nseven\n'), text('eight '), text('8\n'), text('nine\n')],
+      [text('ten\n')],
+    ]);
+    expect(values).toEqual(
+      'one,two,three,love \u2764 you,five,six,seven,eight 8,nine,ten'.split(',')
+    );
+  });
+
+  it('reads on after a page too short to tell its encoding', async () => {
+    const line = (value: string) => text(`${value}\n`);
+    const values = await readBatches([
+      ['first', 'second', 'third', 'fourth', 'a'].map(line),
+      [],
+      ['b'].map(line),
+    ]);
+    expect(values).toEqual(['first', 'second', 'third', 'fourth', 'a', 'b']);
   });
 });

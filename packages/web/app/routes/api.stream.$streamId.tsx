@@ -8,8 +8,11 @@
  * are returned (used for incremental polling).
  *
  * Response headers:
- *   X-Stream-Cursor  – cursor to send back on the next request
- *   X-Stream-Done    – "true" when the stream is fully closed
+ *   X-Stream-Cursor         – cursor to send back on the next request
+ *   X-Stream-Cursor-Offset  – byte offset in the body where the data after
+ *                             that cursor starts; the next request returns
+ *                             it again
+ *   X-Stream-Done           – "true" when the stream is fully closed
  */
 
 import { readStreamChunksServerAction } from '~/server/workflow-server-actions.server';
@@ -55,6 +58,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     };
     if (result.cursor) {
       headers['X-Stream-Cursor'] = result.cursor;
+      headers['X-Stream-Cursor-Offset'] = String(result.cursorOffset);
     }
 
     return new Response(result.buffer, { headers });

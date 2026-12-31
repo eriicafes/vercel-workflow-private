@@ -18,6 +18,11 @@ export interface StreamResponse {
   body: ReadableStream<Uint8Array>;
   /** Cursor to pass on the next request for incremental fetching */
   cursor: string | null;
+  /**
+   * Byte offset in `body` where the data after `cursor` starts. The next
+   * request returns it again.
+   */
+  cursorOffset: number;
   /** Whether the stream is fully closed (no new chunks will arrive) */
   done: boolean;
 }
@@ -64,6 +69,8 @@ export async function readStream(
     return {
       body: response.body,
       cursor: responseCursor,
+      // Absent from an older server: the whole body counts as the overlap.
+      cursorOffset: Number(response.headers.get('X-Stream-Cursor-Offset')) || 0,
       done: streamDone,
     };
   } catch (error) {

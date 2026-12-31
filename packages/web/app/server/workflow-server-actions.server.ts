@@ -1301,6 +1301,11 @@ export interface StreamChunksResult {
   buffer: Uint8Array;
   /** Cursor the client should send back on the next poll to resume, or null */
   cursor: string | null;
+  /**
+   * Where in `buffer` the data after `cursor` starts. The next poll returns
+   * those bytes again, so the client has to skip them.
+   */
+  cursorOffset: number;
   /** Whether the stream is fully closed (no more chunks will ever be written) */
   done: boolean;
 }
@@ -1329,6 +1334,8 @@ export async function readStreamChunksServerAction(
     // cursor=null we've exhausted all pages, but this saved cursor lets
     // the client re-fetch only the last page + any new chunks.
     let resumeCursor: string | null = startCursor ?? null;
+    let totalSize = 0;
+    let cursorOffset = 0;
 
     do {
       const result = await world.streams.getChunks(runId, streamId, {
@@ -1338,19 +1345,16 @@ export async function readStreamChunksServerAction(
 
       for (const chunk of result.data) {
         allChunks.push(chunk.data);
+        totalSize += chunk.data.length;
       }
 
       streamDone = result.done;
       if (result.cursor) {
         resumeCursor = result.cursor;
+        cursorOffset = totalSize;
       }
       pageCursor = result.cursor ?? undefined;
     } while (pageCursor);
-
-    let totalSize = 0;
-    for (const chunk of allChunks) {
-      totalSize += chunk.length;
-    }
 
     const body = new Uint8Array(totalSize);
     let offset = 0;
@@ -1359,7 +1363,12 @@ export async function readStreamChunksServerAction(
       offset += chunk.length;
     }
 
-    return { buffer: body, cursor: resumeCursor, done: streamDone };
+    return {
+      buffer: body,
+      cursor: resumeCursor,
+      cursorOffset,
+      done: streamDone,
+    };
   } catch (error) {
     const actionError = createServerActionError(
       error,
