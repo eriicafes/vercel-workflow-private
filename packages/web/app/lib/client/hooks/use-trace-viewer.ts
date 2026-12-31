@@ -6,11 +6,28 @@ import { mergeById, pollResource } from '~/lib/client/workflow-primitives';
 import { fetchEvents, fetchRun } from '~/lib/rpc-client';
 import type { EnvMap } from '~/lib/types';
 
+/** Page size of a poll while there is history the user has not loaded. */
 const LIVE_POLL_LIMIT = 100;
+/**
+ * Page size and most pages of a poll that follows the end of the log. Together
+ * they bound what one poll reads after a burst; the next one goes on from there.
+ */
+const LIVE_FOLLOW_LIMIT = 1000;
+const LIVE_FOLLOW_MAX_PAGES = 10;
 const INITIAL_PAGE_SIZE = 500;
 const LOAD_MORE_PAGE_SIZE = 100;
 const LIVE_UPDATE_INTERVAL_MS = 5000;
 const AUTO_LOAD_MAX_EVENTS = 500;
+
+/**
+ * How far the event log has been read:
+ * - `behind`: not to its end. There is history the user has not loaded, or
+ *   the first page failed.
+ * - `following`: to its end while the run was still going, so polls read
+ *   everything new.
+ * - `complete`: to its end after the run had completed. Nothing more comes.
+ */
+type LogPosition = 'behind' | 'following' | 'complete';
 
 /**
  * Returns (and keeps up-to-date) the Run and Events for a workflow run.
@@ -34,7 +51,12 @@ export function useWorkflowTraceViewerData(
   const [isLoadingMoreTraceData, setIsLoadingMoreTraceData] = useState(false);
   const [hasEncryptedData, setHasEncryptedData] = useState(false);
 
+  const [logPosition, setLogPosition] = useState<LogPosition>('behind');
+
   const isFetchingRef = useRef(false);
+  // One object per run on screen. A poll that finds another one in its place
+  // belongs to a run that is no longer shown, or to an unmounted view.
+  const sessionRef = useRef<{ polling: boolean } | null>(null);
   const mountedRef = useRef(true);
   const [initialLoadCompleted, setInitialLoadCompleted] = useState(false);
 
@@ -71,14 +93,16 @@ export function useWorkflowTraceViewerData(
       : eventsResult.result.data.map(hydrateResourceIO);
 
     setEvents(mergeById<Event>([], initialEvents, 'eventId'));
-    setEventsCursor(
-      eventsResult.error || !eventsResult.result.hasMore
-        ? undefined
-        : eventsResult.result.cursor
-    );
+    // Kept on the last page too: polls go on from it.
+    setEventsCursor(eventsResult.result?.cursor);
     setEventsHasMore(
       Boolean(!eventsResult.error && eventsResult.result.hasMore)
     );
+    if (eventsResult.error || eventsResult.result.hasMore) {
+      setLogPosition('behind');
+    } else {
+      setLogPosition(runResult.result?.completedAt ? 'complete' : 'following');
+    }
 
     setLoading(false);
     setInitialLoadCompleted(true);
@@ -154,11 +178,12 @@ export function useWorkflowTraceViewerData(
         }
 
         setEventsHasMore(Boolean(nextEventsResult.result.hasMore));
-        setEventsCursor(
-          nextEventsResult.result.hasMore
-            ? nextEventsResult.result.cursor
-            : undefined
-        );
+        if (nextEventsResult.result.cursor) {
+          setEventsCursor(nextEventsResult.result.cursor);
+        }
+        if (!nextEventsResult.result.hasMore) {
+          setLogPosition(run?.completedAt ? 'complete' : 'following');
+        }
       }
     } finally {
       setIsLoadingMoreTraceData(false);
@@ -170,6 +195,7 @@ export function useWorkflowTraceViewerData(
     isLoadingMoreTraceData,
     eventsHasMore,
     eventsCursor,
+    run?.completedAt,
   ]);
 
   useEffect(() => {
@@ -179,42 +205,64 @@ export function useWorkflowTraceViewerData(
     loadMoreTraceData();
   }, [events.length, loadMoreTraceData]);
 
-  const pollRun = useCallback(async (): Promise<boolean> => {
-    if (run?.completedAt) {
-      return false;
-    }
-    const { error, result } = await unwrapServerActionResult(
-      fetchRun(env, runId, 'none')
-    );
-    if (error) {
-      setError(error);
-      return false;
-    }
-    setError(null);
-    setRun(hydrateResourceIO(result));
-    return true;
-  }, [env, runId, run?.completedAt]);
+  // Returns whether the run is known to have completed.
+  const pollRun = useCallback(
+    async (isStale: () => boolean): Promise<boolean> => {
+      if (run?.completedAt) {
+        return true;
+      }
+      const { error, result } = await unwrapServerActionResult(
+        fetchRun(env, runId, 'none')
+      );
+      if (isStale()) {
+        return false;
+      }
+      if (error) {
+        setError(error);
+        return false;
+      }
+      setError(null);
+      setRun(hydrateResourceIO(result));
+      return Boolean(result.completedAt);
+    },
+    [env, runId, run?.completedAt]
+  );
 
-  // Poll for new events
+  // Poll for new events. Everything new is read only when following the log:
+  // otherwise the pages after the cursor are history the user has not asked
+  // for, and a poll takes one small page of it.
   const pollEvents = useCallback(
-    () =>
-      pollResource<Event>({
-        fetchFn: () =>
+    (from: string | undefined, isStale: () => boolean) => {
+      const following = logPosition !== 'behind';
+      let lastCursor = from;
+      return pollResource<Event>({
+        fetchFn: (cursor) =>
           unwrapServerActionResult(
             fetchEvents(env, runId, {
-              cursor: eventsCursor,
+              cursor,
               sortOrder: 'asc',
-              limit: LIVE_POLL_LIMIT,
+              limit: following ? LIVE_FOLLOW_LIMIT : LIVE_POLL_LIMIT,
               withData: false,
             })
           ),
+        cursor: from,
+        maxPages: following ? LIVE_FOLLOW_MAX_PAGES : 1,
         setItems: setEvents,
-        setCursor: setEventsCursor,
+        // Loading more history can overtake a poll. Don't move back then.
+        setCursor: (cursor) => {
+          const previous = lastCursor;
+          lastCursor = cursor;
+          setEventsCursor((current) =>
+            current === previous ? cursor : current
+          );
+        },
         setError,
         idKey: 'eventId',
         transform: hydrateResourceIO,
-      }),
-    [env, runId, eventsCursor]
+        isStale,
+      });
+    },
+    [env, runId, logPosition]
   );
 
   // Update function for live polling
@@ -224,16 +272,59 @@ export function useWorkflowTraceViewerData(
     }
 
     let foundNewItems = false;
+    const session = sessionRef.current;
+    const isStale = () => sessionRef.current !== session;
 
     try {
-      const [_, eventsUpdated] = await Promise.all([pollRun(), pollEvents()]);
-      foundNewItems = eventsUpdated;
+      const wasCompleted = Boolean(run?.completedAt);
+      let [isCompleted, polled] = await Promise.all([
+        pollRun(isStale),
+        pollEvents(eventsCursor, isStale),
+      ]);
+      foundNewItems = polled.foundNewItems;
+
+      // The events were read alongside the run, so the last ones may have been
+      // written in between. Read on once now that nothing more can follow.
+      if (isCompleted && !wasCompleted && polled.hasMore === false) {
+        polled = await pollEvents(polled.cursor, isStale);
+        foundNewItems ||= polled.foundNewItems;
+      }
+
+      if (isStale() || polled.hasMore === undefined) {
+        return { foundNewItems };
+      }
+      if (wasCompleted) {
+        setError(null);
+      }
+      if (!polled.hasMore) {
+        setEventsHasMore(false);
+        setLogPosition(isCompleted ? 'complete' : 'following');
+      } else if (logPosition === 'behind' && !eventsHasMore) {
+        // The first page had failed, and this one stands in for it.
+        setEventsHasMore(true);
+      }
     } catch (err) {
       console.error('Update error:', err);
     }
 
     return { foundNewItems };
-  }, [pollEvents, initialLoadCompleted, pollRun]);
+  }, [
+    pollEvents,
+    pollRun,
+    initialLoadCompleted,
+    run?.completedAt,
+    eventsCursor,
+    eventsHasMore,
+    logPosition,
+  ]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new session per run
+  useEffect(() => {
+    sessionRef.current = { polling: false };
+    return () => {
+      sessionRef.current = null;
+    };
+  }, [env, runId]);
 
   // Initial load
   useEffect(() => {
@@ -248,20 +339,29 @@ export function useWorkflowTraceViewerData(
     };
   }, []);
 
-  // Live polling
+  // Live polling. It goes on after the run has completed until the end of the
+  // log is read, unless what is left is history for the user to load.
+  const isSettled =
+    Boolean(run?.completedAt) && (eventsHasMore || logPosition === 'complete');
   useEffect(() => {
-    if (!live || !initialLoadCompleted || run?.completedAt) {
+    if (!live || !initialLoadCompleted || isSettled) {
       return;
     }
 
-    const interval = setInterval(() => {
-      update();
+    const interval = setInterval(async () => {
+      const session = sessionRef.current;
+      if (!session || session.polling) {
+        return;
+      }
+      session.polling = true;
+      await update();
+      session.polling = false;
     }, LIVE_UPDATE_INTERVAL_MS);
 
     return () => {
       clearInterval(interval);
     };
-  }, [live, initialLoadCompleted, update, run?.completedAt]);
+  }, [live, initialLoadCompleted, update, isSettled]);
 
   return {
     run: run ?? ({} as WorkflowRun),

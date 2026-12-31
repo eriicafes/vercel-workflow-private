@@ -174,6 +174,12 @@ The `executionContext` field on workflow runs is a flexible JSONB/CBOR object th
 
 In the standalone web app, [[packages/web/app/lib/client/hooks/use-resource-data.ts#fetchSpanDetailResource|span details]] read eligible finished steps by the creation and terminal event IDs already in the trace. Older specs, retries, expired data, incomplete traces, and unavailable event payloads use the normal step lookup. Both paths use the same run hydrator for encrypted and by-reference data.
 
+### Live trace polling
+
+While a run is open in the standalone web app, [[packages/web/app/lib/client/hooks/use-trace-viewer.ts#useWorkflowTraceViewerData|`useWorkflowTraceViewerData`]] polls its run and new events every 5 seconds, one poll at a time.
+
+Once the end of the event log has been read, a poll reads every new page up to a bound and the next poll goes on from its cursor. While there is history the user has not scrolled to, a poll takes one small page only, so opening a long run never reads its whole log. A completed run is polled until its log has been read to the end after the completion was seen, because the run and its events are read by separate requests.
+
 ### World packages must not hold mutable module state
 
 `@workflow/world-local` and `@workflow/world-vercel` are bundled into the host
