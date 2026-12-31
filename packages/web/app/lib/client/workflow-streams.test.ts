@@ -73,12 +73,17 @@ describe('readStream', () => {
     mockFetchResponse({
       ok: true,
       body: mockBody,
-      headers: { 'X-Stream-Cursor': 'abc123', 'X-Stream-Done': 'false' },
+      headers: {
+        'X-Stream-Cursor': 'abc123',
+        'X-Stream-Cursor-Offset': '42',
+        'X-Stream-Done': 'false',
+      },
     });
 
     const result = await readStream(env, 'stream-1', 'run-1');
     expect(result.body).toBe(mockBody);
     expect(result.cursor).toBe('abc123');
+    expect(result.cursorOffset).toBe(42);
     expect(result.done).toBe(false);
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/stream/stream-1?runId=run-1',
@@ -102,6 +107,7 @@ describe('readStream', () => {
     );
     expect(result.done).toBe(true);
     expect(result.cursor).toBeNull();
+    expect(result.cursorOffset).toBe(0);
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/stream/stream-1?runId=run-1&cursor=cur_xyz',
       expect.any(Object)
