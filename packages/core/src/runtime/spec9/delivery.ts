@@ -6427,11 +6427,11 @@ async function runDelivery(
      * that it has not absorbed yet.
      */
     function knownEvents(): Event[] {
+      if (!log) return [...ownOpenWaits.values()];
+      const held = indexOf(log.events);
       return [
-        ...(log?.events ?? []),
-        ...[...ownOpenWaits.values()].filter(
-          (wait) => !log?.events.some((event) => event.eventId === wait.eventId)
-        ),
+        ...log.events,
+        ...[...ownOpenWaits.values()].filter((wait) => !held.has(wait.eventId)),
       ];
     }
 
@@ -6447,13 +6447,7 @@ async function runDelivery(
      */
     async function armCreatedWaitTimers(): Promise<void> {
       if (ownOpenWaits.size === 0) return;
-      const events = [
-        ...(log?.events ?? []),
-        ...[...ownOpenWaits.values()].filter(
-          (wait) => !log?.events.some((event) => event.eventId === wait.eventId)
-        ),
-      ];
-      const ownChain = openWaits(events).filter(
+      const ownChain = openWaits(knownEvents()).filter(
         (wait) =>
           (waitCreatorMessageId(wait.event) ?? creatorMessageId) ===
           creatorMessageId
@@ -6719,13 +6713,7 @@ async function runDelivery(
         }
       }
       await enqueueStepMessages(run, immediate);
-      const events = [
-        ...(log?.events ?? []),
-        ...[...ownOpenWaits.values()].filter(
-          (wait) => !log?.events.some((event) => event.eventId === wait.eventId)
-        ),
-      ];
-      await armTimers(events);
+      await armTimers(knownEvents());
     }
 
     /**
