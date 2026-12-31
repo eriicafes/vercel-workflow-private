@@ -3,7 +3,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { PostgreSqlContainer } from '@testcontainers/postgresql';
 import { EntityConflictError, RunExpiredError } from '@workflow/errors';
 import type { AnyEventRequest } from '@workflow/world';
-import { ulid } from 'ulid';
+import { monotonicFactory, ulid } from 'ulid';
 import {
   afterAll,
   beforeAll,
@@ -45,6 +45,7 @@ describe('retention sweep', () => {
   }
 
   let container: Awaited<ReturnType<PostgreSqlContainer['start']>>;
+  let dbUrl: string;
   let pool: TestPool;
   let drizzle: ReturnType<typeof createClient>;
   let runs: ReturnType<typeof createRunsStorage>;
@@ -53,7 +54,7 @@ describe('retention sweep', () => {
 
   beforeAll(async () => {
     container = await new PostgreSqlContainer('postgres:15-alpine').start();
-    const dbUrl = container.getConnectionUri();
+    dbUrl = container.getConnectionUri();
     process.env.DATABASE_URL = dbUrl;
     process.env.WORKFLOW_POSTGRES_URL = dbUrl;
     execSync('pnpm db:push', {
@@ -771,6 +772,146 @@ describe('retention sweep', () => {
       );
       const chunks = await streamer.streams.getChunks(old.runId, liveStream);
       expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[]]);
+    });
+
+    it('keeps the streams of other runs readable once a run is swept', async () => {
+      const swept = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      const deleted = await seedRun();
+      const live = await seedRun({ finish: false });
+      expect(
+        (
+          await sweepRetention(
+            drizzle,
+            { metadataRetentionMs: DAY_MS },
+            'workflow_'
+          )
+        ).runsDeleted
+      ).toBe(1);
+      await runs.deleteDataMany?.({ runIds: [deleted.runId] });
+
+      // Rows of the live run between rows of the two deleted ones, put in the
+      // table directly since a write would refuse the latter.
+      const name = `shared-${live.runId}`;
+      const nextId = monotonicFactory();
+      const insertChunk = async (runId: string | null, byte: number) => {
+        const id = `chnk_${nextId()}`;
+        await pool.query(
+          `INSERT INTO workflow.workflow_stream_chunks(id, stream_id, run_id, data, eof)
+           VALUES ($1, $2, $3, $4, false)`,
+          [id, name, runId, Buffer.from([byte])]
+        );
+        return id;
+      };
+      await insertChunk(live.runId, 1);
+      await insertChunk(swept.runId, 2);
+      await insertChunk(deleted.runId, 3);
+      await insertChunk(null, 4);
+      await insertChunk(live.runId, 5);
+
+      // Whichever run the stream is read for, even one that wrote none of it,
+      // each row answers for its own.
+      const readFor = [live, swept, deleted, { runId: `wrun_${ulid()}` }];
+      for (const { runId } of readFor) {
+        const page = await streamer.streams.getChunks(runId, name);
+        expect(page.data.map((chunk) => [...chunk.data])).toEqual([
+          [1],
+          [],
+          [],
+          [4],
+          [5],
+        ]);
+
+        // `get()` drops empty chunks, and reads with a start index through a
+        // different expression.
+        for (const [startIndex, expected] of [
+          [undefined, [1, 4, 5]],
+          [1, [4, 5]],
+        ] as const) {
+          const stream = await streamer.streams.get(runId, name, startIndex);
+          const reader = stream.getReader();
+          const bytes: number[] = [];
+          while (bytes.length < expected.length) {
+            bytes.push(...((await reader.read()).value ?? []));
+          }
+          expect(bytes).toEqual(expected);
+          await reader.cancel();
+        }
+      }
+
+      // Live delivery: one notified range over a swept row and a live one.
+      const reader = (
+        await streamer.streams.get(live.runId, name, 5)
+      ).getReader();
+      const next = reader.read();
+      await sleep(100); // past the initial read, so only live delivery is left
+      const firstChunkId = await insertChunk(swept.runId, 6);
+      const chunkId = await insertChunk(live.runId, 7);
+      await pool.query("SELECT pg_notify('workflow_event_chunk', $1)", [
+        JSON.stringify({ streamId: name, chunkId, firstChunkId }),
+      ]);
+      expect([...((await next).value ?? [])]).toEqual([7]);
+      await streamer.streams.write(live.runId, name, new Uint8Array([8]));
+      expect([...((await reader.read()).value ?? [])]).toEqual([8]);
+      await reader.cancel();
+    });
+
+    it.each([
+      'swept',
+      'deleted',
+    ] as const)('serves no bytes of a run %s between the two queries of a read', async (how) => {
+      const run = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      const other = await seedRun({ finish: false });
+
+      const deleteRun = () =>
+        how === 'deleted'
+          ? runs.deleteDataMany?.({ runIds: [run.runId] })
+          : sweepRetention(
+              drizzle,
+              { metadataRetentionMs: DAY_MS },
+              'workflow_'
+            );
+
+      // A chunk of another run makes the read query again. Delete the run
+      // once the first of the two has read its bytes.
+      const racingPool = new TestPool({ connectionString: dbUrl, max: 2 });
+      const query = racingPool.query.bind(racingPool);
+      const seen: number[][] = [];
+      racingPool.query = (async (...args: Parameters<typeof query>) => {
+        const result = await query(...args);
+        const { text } = args[0] as unknown as { text: string };
+        if (text.includes('workflow_swept_runs')) {
+          seen.push(
+            result.rows.map((row: unknown[]) =>
+              Number((row.at(-1) as Buffer | null)?.length ?? -1)
+            )
+          );
+          if (seen.length === 1) await deleteRun();
+        }
+        return result;
+      }) as unknown as typeof racingPool.query;
+      const racing = createStreamer(racingPool, createClient(racingPool));
+      try {
+        const name = `racing-${run.runId}`;
+        await streamer.streams.write(run.runId, name, new Uint8Array([1]));
+        await streamer.streams.write(other.runId, name, new Uint8Array([2]));
+
+        const page = await racing.streams.getChunks(run.runId, name);
+        // The first query read the byte; the second, and the page, did not.
+        expect(seen).toEqual(
+          how === 'deleted'
+            ? [
+                [1, -1],
+                [0, 1],
+              ]
+            : [[1, -1], [1]]
+        );
+        expect(page.data.map((chunk) => [...chunk.data])).toEqual(
+          how === 'deleted' ? [[], [2]] : [[2]]
+        );
+      } finally {
+        await racing.close();
+        await racingPool.end();
+      }
     });
 
     it('keeps writing streams of a run with no row that was never swept', async () => {

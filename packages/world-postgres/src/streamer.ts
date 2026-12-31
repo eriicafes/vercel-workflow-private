@@ -6,7 +6,7 @@ import type {
   Streamer,
   StreamInfoResponse,
 } from '@workflow/world';
-import { and, asc, between, eq, gt, lt, sql } from 'drizzle-orm';
+import { and, asc, between, eq, gt, lt, type SQL, sql } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import type { Pool, PoolClient } from 'pg';
 import { incrementBase32, monotonicFactory, TIME_LEN } from 'ulid';
@@ -132,12 +132,41 @@ export function createStreamer(
   // tombstone stands for it: a chunk a producer still open wrote as the
   // sweep committed is refused too (see `appendChunks`), and this keeps any
   // that got past that unreadable as well.
-  const chunkDataUnlessRunDeleted = sql<Buffer>`CASE WHEN EXISTS (
+  const checkedChunkData = (runId: SQL) =>
+    sql<Buffer>`CASE WHEN EXISTS (
       SELECT 1 FROM ${Schema.runs} r
-      WHERE r.id = ${streams.runId} AND r.expired_at IS NOT NULL
+      WHERE r.id = ${runId} AND r.expired_at IS NOT NULL
     ) OR EXISTS (
-      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streams.runId}
+      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${runId}
     ) THEN ''::bytea ELSE ${streams.chunkData} END`.mapWith(streams.chunkData);
+  // Qualified by hand: drizzle renders a column of a single-table select as
+  // its bare name, and in the subqueries above a bare `run_id` is the
+  // tombstone's own column, which matches as soon as any tombstone exists.
+  const chunkRunId = sql`${streams}.${sql.identifier(streams.runId.name)}`;
+  const chunkDataUnlessRunDeleted = checkedChunkData(chunkRunId);
+
+  /**
+   * Reads chunks of the stream `runId` is reading. `select` runs the query
+   * with the given expression as each row's `data`.
+   *
+   * Checking each row's own run is expensive on a long stream: Postgres may
+   * read the whole runs table to do it, even for one page, and the estimated
+   * cost alone makes it JIT-compile the query. Nearly always the run reading
+   * a stream wrote all of it, so this checks that one run, once per query,
+   * and marks a chunk of any other run with null. Only if there is one does
+   * the query run again, with every row checked by its own run.
+   */
+  const selectChunks = async <T extends { data: Buffer }>(
+    runId: string | undefined,
+    select: (data: SQL<Buffer>) => Promise<T[]>
+  ): Promise<T[]> => {
+    if (runId) {
+      const ownChunkData = sql<Buffer>`CASE WHEN ${chunkRunId} = ${runId} THEN ${checkedChunkData(sql`${runId}`)} END`;
+      const rows = await select(ownChunkData.mapWith(streams.chunkData));
+      if (rows.every((row) => row.data !== null)) return rows;
+    }
+    return select(chunkDataUnlessRunDeleted);
+  };
 
   const STREAM_TOPIC = 'workflow_event_chunk';
 
@@ -222,27 +251,30 @@ export function createStreamer(
 
   const loadPersistedChunks = (
     name: string,
-    skip = 0
+    skip = 0,
+    runId?: string
   ): Promise<StreamChunkEvent[]> =>
-    drizzle
-      .select({
-        id: streams.chunkId,
-        eof: streams.eof,
-        // With `skip`, the first `skip` data rows in id order come back with an
-        // empty payload: exactly the rows `get()`'s `enqueue` drops for its
-        // start index, which counts data rows but not EOF markers. A change to
-        // how `enqueue` counts must change this filter too. `float8` so an
-        // `Infinity` start index compares as a number.
-        data:
-          skip > 0
-            ? sql<Buffer>`CASE WHEN ${streams.eof} OR count(*) FILTER (WHERE NOT ${streams.eof}) OVER (ORDER BY ${streams.chunkId} ROWS UNBOUNDED PRECEDING) > ${skip}::float8 THEN ${chunkDataUnlessRunDeleted} ELSE ''::bytea END`.mapWith(
-                streams.chunkData
-              )
-            : chunkDataUnlessRunDeleted,
-      })
-      .from(streams)
-      .where(and(eq(streams.streamId, name)))
-      .orderBy(streams.chunkId);
+    selectChunks(runId, (data) =>
+      drizzle
+        .select({
+          id: streams.chunkId,
+          eof: streams.eof,
+          // With `skip`, the first `skip` data rows in id order come back with an
+          // empty payload: exactly the rows `get()`'s `enqueue` drops for its
+          // start index, which counts data rows but not EOF markers. A change to
+          // how `enqueue` counts must change this filter too. `float8` so an
+          // `Infinity` start index compares as a number.
+          data:
+            skip > 0
+              ? sql<Buffer>`CASE WHEN ${streams.eof} OR count(*) FILTER (WHERE NOT ${streams.eof}) OVER (ORDER BY ${streams.chunkId} ROWS UNBOUNDED PRECEDING) > ${skip}::float8 THEN ${data} ELSE ''::bytea END`.mapWith(
+                  streams.chunkData
+                )
+              : data,
+        })
+        .from(streams)
+        .where(and(eq(streams.streamId, name)))
+        .orderBy(streams.chunkId)
+    );
 
   // The chunkId of the first EOF row, if any has been written. A producer
   // that retries a terminal write can append data and EOF rows after it;
@@ -583,7 +615,7 @@ export function createStreamer(
       },
 
       async getChunks(
-        _runId: string,
+        runId: string,
         name: string,
         options?: GetChunksOptions
       ): Promise<StreamChunksResponse> {
@@ -610,26 +642,28 @@ export function createStreamer(
         // Fetch only data rows (exclude EOF) with limit + 1 to detect hasMore.
         // Filtering EOF here avoids the edge case where an EOF row sorting
         // mid-batch (e.g. due to clock skew) silently drops data rows.
-        const rows = await drizzle
-          .select({
-            chunkId: streams.chunkId,
-            data: chunkDataUnlessRunDeleted,
-          })
-          .from(streams)
-          .where(
-            and(
-              eq(streams.streamId, name),
-              eq(streams.eof, false),
-              ...(firstEofChunkId
-                ? [lt(streams.chunkId, firstEofChunkId)]
-                : []),
-              ...(cursorChunkId
-                ? [gt(streams.chunkId, cursorChunkId as `chnk_${string}`)]
-                : [])
+        const rows = await selectChunks(runId, (data) =>
+          drizzle
+            .select({
+              chunkId: streams.chunkId,
+              data,
+            })
+            .from(streams)
+            .where(
+              and(
+                eq(streams.streamId, name),
+                eq(streams.eof, false),
+                ...(firstEofChunkId
+                  ? [lt(streams.chunkId, firstEofChunkId)]
+                  : []),
+                ...(cursorChunkId
+                  ? [gt(streams.chunkId, cursorChunkId as `chnk_${string}`)]
+                  : [])
+              )
             )
-          )
-          .orderBy(asc(streams.chunkId))
-          .limit(limit + 1);
+            .orderBy(asc(streams.chunkId))
+            .limit(limit + 1)
+        );
 
         const hasMore = rows.length > limit;
         const pageRows = rows.slice(0, limit);
@@ -701,7 +735,7 @@ export function createStreamer(
       },
 
       async get(
-        _runId: string,
+        runId: string,
         name: string,
         startIndex?: number
       ): Promise<ReadableStream<Uint8Array>> {
@@ -795,7 +829,7 @@ export function createStreamer(
 
             // A rejection here fails the stream; detach the listener that was
             // registered above so a failing stream does not leak on each read.
-            const chunks = await loadPersistedChunks(name, offset).catch(
+            const chunks = await loadPersistedChunks(name, offset, runId).catch(
               (err) => {
                 cleanup();
                 throw err;
