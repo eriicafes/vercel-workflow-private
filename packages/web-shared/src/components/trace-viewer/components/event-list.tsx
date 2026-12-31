@@ -1,5 +1,5 @@
 import { Circle, CircleGauge, Lock } from 'lucide-react';
-import { useRef } from 'react';
+import { memo, useRef } from 'react';
 import { cn } from '../../../lib/cn';
 import { getSpanColors } from '../../../lib/palette';
 import {
@@ -115,7 +115,10 @@ const EventRow = ({
   );
 };
 
-const EventList = ({
+// Memoized because the viewer re-renders on every pointer move and zoom frame:
+// keep its props stable. Marked pure so pages without the trace viewer can still
+// drop this module.
+const EventList = /* @__PURE__ */ memo(function EventList({
   spans,
   activeSpanId,
   searchResult,
@@ -125,7 +128,7 @@ const EventList = ({
   activeSpanId: string | null;
   searchResult: SpanSearchResult;
   onSelectSpan: (spanId: string) => void;
-}) => {
+}) {
   const listRef = useRef<HTMLUListElement>(null);
   const { start, end } = useRowWindow(listRef, spans.length, ROW_HEIGHT_PX);
 
@@ -151,6 +154,6 @@ const EventList = ({
       ))}
     </ul>
   );
-};
+});
 
 export default EventList;
