@@ -181,17 +181,19 @@ describe('useWorkflowTraceViewerData', () => {
         } as WorkflowRun,
       });
       let first = true;
-      vi.mocked(fetchEvents).mockImplementation((
-        async (_env, _id, opts: any) => {
-          if (opts?.withData) return eventsPage([], { hasMore: false });
-          const log = first ? atFirst : stored;
-          first = false;
-          return eventsPage(log.slice(Number(opts.cursor ?? 0)), {
-            cursor: hasCursor ? String(log.length) : undefined,
-            hasMore: false,
-          }) as typeof fetchEvents);
-        }
-      );
+      vi.mocked(fetchEvents).mockImplementation((async (
+        _env,
+        _id,
+        opts: any
+      ) => {
+        if (opts?.withData) return eventsPage([], { hasMore: false });
+        const log = first ? atFirst : stored;
+        first = false;
+        return eventsPage(log.slice(Number(opts.cursor ?? 0)), {
+          cursor: hasCursor ? String(log.length) : undefined,
+          hasMore: false,
+        });
+      }) as typeof fetchEvents);
     }
 
     async function load() {
