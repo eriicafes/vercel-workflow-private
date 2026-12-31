@@ -289,11 +289,17 @@ export function createStreamer(pool: Pool, drizzle: Drizzle): PostgresStreamer {
   // tombstone stands for it: a chunk a producer still open wrote as the
   // sweep committed is refused too (see `appendChunks`), and this keeps any
   // that got past that unreadable as well.
+  //
+  // The chunk's column is qualified by hand: drizzle renders a column of a
+  // single-table select as its bare name, and in the tombstone subquery a bare
+  // `run_id` is the tombstone's own column, which matches as soon as any run
+  // was swept.
+  const chunkRunId = sql`${streams}.${sql.identifier(streams.runId.name)}`;
   const chunkDataUnlessRunDeleted = sql<Buffer>`CASE WHEN EXISTS (
       SELECT 1 FROM ${Schema.runs} r
-      WHERE r.id = ${streams.runId} AND r.expired_at IS NOT NULL
+      WHERE r.id = ${chunkRunId} AND r.expired_at IS NOT NULL
     ) OR EXISTS (
-      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${streams.runId}
+      SELECT 1 FROM ${Schema.sweptRuns} t WHERE t.run_id = ${chunkRunId}
     ) THEN ''::bytea ELSE ${streams.chunkData} END`.mapWith(streams.chunkData);
 
   const STREAM_TOPIC = 'workflow_event_chunk';
