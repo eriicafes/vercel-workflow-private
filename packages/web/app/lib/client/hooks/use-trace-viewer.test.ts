@@ -277,6 +277,54 @@ describe('useWorkflowTraceViewerData', () => {
     expect(pageFetchCount()).toBe(before);
   });
 
+  it('loads history to its end when pages hold fewer events than asked for', async () => {
+    // A World may end a page early (world-local caps its bytes), and one of
+    // the pages fails: the next load asks for the same one again.
+    const log = makeEvents(0, 2100) as { eventId: string }[];
+    let failNext = false;
+    vi.mocked(fetchRun).mockResolvedValue({
+      success: true,
+      data: WORKFLOW_RUN,
+    });
+    vi.mocked(fetchEvents).mockImplementation(async (_env, _runId, opts) => {
+      const { cursor, limit = 1000, withData } = opts;
+      if (withData) return eventsPage([], { hasMore: false }) as any;
+      if (failNext) {
+        failNext = false;
+        return {
+          success: false,
+          error: { message: 'connection lost', layer: 'API' },
+        };
+      }
+      const from = cursor ? log.findIndex((e) => e.eventId === cursor) + 1 : 0;
+      const to = from + Math.min(limit, 700);
+      return eventsPage(log.slice(from, to), {
+        cursor: log[Math.min(to, log.length) - 1].eventId,
+        hasMore: to < log.length,
+      }) as any;
+    });
+
+    const { result } = renderHook(() =>
+      useWorkflowTraceViewerData(env, 'run-1')
+    );
+    const shown = () => result.current.events.map((e) => e.eventId);
+    await waitFor(() => expect(shown()).toHaveLength(500));
+
+    await act(() => result.current.loadMoreTraceData());
+    expect(shown()).toHaveLength(1200);
+
+    failNext = true;
+    await act(() => result.current.loadMoreTraceData());
+    expect(result.current.error?.message).toBe('connection lost');
+    expect(shown()).toHaveLength(1200);
+    expect(result.current.hasMoreTraceData).toBe(true);
+
+    await act(() => result.current.loadMoreTraceData());
+    await act(() => result.current.loadMoreTraceData());
+    expect(shown()).toEqual(log.map((e) => e.eventId));
+    expect(result.current.hasMoreTraceData).toBe(false);
+  });
+
   it('does not load more while a load is already in flight', async () => {
     vi.mocked(fetchRun).mockResolvedValue({
       success: true,

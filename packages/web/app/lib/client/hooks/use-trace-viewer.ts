@@ -8,7 +8,11 @@ import type { EnvMap } from '~/lib/types';
 
 const LIVE_POLL_LIMIT = 100;
 const INITIAL_PAGE_SIZE = 500;
-const LOAD_MORE_PAGE_SIZE = 100;
+/**
+ * Follow-up pages are read one after another, so their size sets how many
+ * round trips a long run takes. 1000 is the most a World accepts.
+ */
+const LOAD_MORE_PAGE_SIZE = 1000;
 const LIVE_UPDATE_INTERVAL_MS = 5000;
 const AUTO_LOAD_MAX_EVENTS = 500;
 
