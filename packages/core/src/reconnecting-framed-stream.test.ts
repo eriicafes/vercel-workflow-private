@@ -264,6 +264,98 @@ describe('createReconnectingFramedStream', () => {
     expect(calls).toEqual([0, 2, 2]);
   });
 
+  describe('while the World is unavailable', () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Delivers one frame, drops, then refuses to reopen until `upAt`. */
+    function outageWorld(upAt: number, refusal: () => Error) {
+      const world = {
+        specVersion: SPEC_VERSION_CURRENT,
+        streams: {
+          get: vi.fn(async (_runId: string, _name: string, index?: number) => {
+            if (!index) {
+              return scriptedStream([
+                { kind: 'value', value: payloadFrame(1) },
+                { kind: 'error', err: new Error('connection reset') },
+              ]);
+            }
+            if (Date.now() < upAt) throw refusal();
+            return scriptedStream([{ kind: 'value', value: payloadFrame(2) }]);
+          }),
+        },
+      } as unknown as World;
+      setWorld(world);
+      return vi.mocked(world.streams.get);
+    }
+
+    it('survives an outage of 30 seconds with the default budget', async () => {
+      const get = outageWorld(
+        Date.now() + 30_000,
+        () => new StreamError('connect ECONNREFUSED')
+      );
+      const chunks: Uint8Array[] = [];
+      const read = readInto(
+        createReconnectingFramedStream(RUN_ID, 's', 0),
+        chunks
+      );
+      await vi.advanceTimersByTimeAsync(32_000);
+
+      expect(await read).toBeUndefined();
+      expect(chunks).toEqual([payloadFrame(1), payloadFrame(2)]);
+      expect(get.mock.calls.length).toBeLessThan(FRAMED_STREAM_MAX_RECONNECTS);
+    });
+
+    it('still fails once the budget is spent', async () => {
+      const get = outageWorld(
+        Number.POSITIVE_INFINITY,
+        () => new StreamError('connect ECONNREFUSED')
+      );
+      const read = readInto(createReconnectingFramedStream(RUN_ID, 's', 0), []);
+      await vi.advanceTimersByTimeAsync(120_000);
+
+      expect(await read).toHaveProperty(
+        'message',
+        expect.stringMatching(/exceeded maximum reconnection attempts/)
+      );
+      expect(get).toHaveBeenCalledTimes(FRAMED_STREAM_MAX_RECONNECTS + 1);
+    });
+
+    it('does not wait between attempts on an error that waiting cannot fix', async () => {
+      const get = outageWorld(
+        Number.POSITIVE_INFINITY,
+        () => new StreamError('Forbidden', { status: 403 })
+      );
+      const read = readInto(createReconnectingFramedStream(RUN_ID, 's', 0), []);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(StreamError.is(await read)).toBe(true);
+      expect(get).toHaveBeenCalledTimes(FRAMED_STREAM_MAX_RECONNECTS + 1);
+    });
+
+    it('stops at once when canceled between attempts', async () => {
+      const get = outageWorld(
+        Number.POSITIVE_INFINITY,
+        () => new StreamError('connect ECONNREFUSED')
+      );
+      const reader = createReconnectingFramedStream(RUN_ID, 's', 0).getReader();
+      await reader.read();
+      const pending = reader.read();
+      await vi.advanceTimersByTimeAsync(5_000);
+      const attempts = get.mock.calls.length;
+
+      await reader.cancel('client abort');
+      await pending;
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(get).toHaveBeenCalledTimes(attempts);
+    });
+  });
+
   it('surfaces retention expiry from a reconnect without retrying it', async () => {
     const expired = new StreamExpiredError(
       'stream expired',

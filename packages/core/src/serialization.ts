@@ -965,6 +965,16 @@ const getFramedStreamMaxTotalReconnects = (): number =>
   );
 
 /**
+ * Pause after a reopen that failed because the World is unavailable. It doubles
+ * with each failed reopen in a row, up to the maximum. Refused connections fail
+ * within milliseconds, so without it an outage of a fraction of a second would
+ * spend the whole reconnect budget. With the default budget a read rides out
+ * about 90 seconds.
+ */
+const FRAMED_STREAM_REOPEN_DELAY_MS = 100;
+const FRAMED_STREAM_REOPEN_MAX_DELAY_MS = 2_000;
+
+/**
  * Consecutive live-read sessions that may end without receiving any bytes while
  * the stream's metadata reports a chunk at the resume index, before the read
  * fails. Such a session is not waiting for new data: the chunk is known to
@@ -1036,6 +1046,7 @@ export function createReconnectingFramedStream(
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   let canceled = false;
   let cancelReason: unknown;
+  let endPause: (() => void) | undefined;
   let buffer = new Uint8Array(0);
   // Read telemetry (same semantics as WorkflowServerReadableStream):
   // dispatch time, first-connect duration, first-frame latch, and totals.
@@ -1147,6 +1158,17 @@ export function createReconnectingFramedStream(
     }
   }
 
+  /** Waits `ms`, or until the read is canceled. */
+  function pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      endPause = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
   async function reconnect(): Promise<boolean> {
     if (canceled) return false;
     if (reader) {
@@ -1169,6 +1191,7 @@ export function createReconnectingFramedStream(
     // stream.
     const maxReconnects = getFramedStreamMaxReconnects();
     const maxTotalReconnects = getFramedStreamMaxTotalReconnects();
+    let delayMs = FRAMED_STREAM_REOPEN_DELAY_MS;
     for (;;) {
       reconnectCount++;
       totalReconnectCount++;
@@ -1191,8 +1214,15 @@ export function createReconnectingFramedStream(
         // Preserve the typed error immediately instead of turning one 410 into
         // 50 reconnect attempts and a generic budget-exhaustion error.
         if (StreamExpiredError.is(error)) throw error;
-        // Reopen failed transiently; loop to retry, counting against the
-        // budget so a server that never recovers still terminates the stream.
+        // Reopen failed; loop to retry, counting against the budget so a
+        // server that never recovers still terminates the stream. Pause first
+        // only if waiting can help, so that other errors surface as fast as
+        // the attempts fail.
+        if (isRetryableWorldError(error) && reconnectCount < maxReconnects) {
+          await pause(delayMs);
+          if (canceled) return false;
+          delayMs = Math.min(delayMs * 2, FRAMED_STREAM_REOPEN_MAX_DELAY_MS);
+        }
       }
     }
   }
@@ -1330,6 +1360,7 @@ export function createReconnectingFramedStream(
     cancel: async (reason) => {
       canceled = true;
       cancelReason = reason;
+      endPause?.();
       const currentReader = reader;
       reader = undefined;
       if (currentReader) {
