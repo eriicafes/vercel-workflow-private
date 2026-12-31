@@ -38,8 +38,9 @@ export function useIntersectionObserver(
 
     if (!hasIOSupport || frozen || !node) return;
 
-    const updateEntry = ([entry]: IntersectionObserverEntry[]): void => {
-      setEntry(entry);
+    // One callback can carry several entries for the target, oldest first.
+    const updateEntry = (entries: IntersectionObserverEntry[]): void => {
+      setEntry(entries.at(-1));
     };
 
     const observer = new IntersectionObserver(updateEntry, {
