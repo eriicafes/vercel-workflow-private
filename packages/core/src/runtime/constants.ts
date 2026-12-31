@@ -693,7 +693,8 @@ export const MAX_BATCH_EVENTS = 16;
  * one batch, together with the 3 inline starts.
  *
  * Bounded by world-vercel's batch limit of 100 events, and by bytes through
- * {@link MAX_IN_BAND_CREATION_BATCH_BYTES}.
+ * {@link MAX_IN_BAND_CREATION_BATCH_BYTES}. Also the most sleeps due together
+ * that one batch completes.
  */
 export const MAX_IN_BAND_CREATION_BATCH_EVENTS = 64;
 

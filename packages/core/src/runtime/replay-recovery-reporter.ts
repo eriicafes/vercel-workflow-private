@@ -58,6 +58,11 @@ export class ReplayRecoveryReporter {
     this.active = true;
   }
 
+  /** Whether the next {@link withEventCreate} write carries the telemetry. */
+  get owesReport(): boolean {
+    return this.active && !this.reported;
+  }
+
   /**
    * Decorate one natural event write with recovery telemetry.
    *
@@ -69,7 +74,7 @@ export class ReplayRecoveryReporter {
     params: CreateEventParams | undefined,
     create: (params: CreateEventParams | undefined) => Promise<T>
   ): Promise<T> {
-    if (!this.active || this.reported) return create(params);
+    if (!this.owesReport) return create(params);
 
     this.reported = true;
     try {

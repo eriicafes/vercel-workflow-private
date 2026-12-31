@@ -413,6 +413,84 @@ describe('createWorkflowRunEventBatch', () => {
     agent.assertNoPendingInterceptors();
   });
 
+  it('sends in-band sleep completions, and passes on the report and a refusal behind the first', async () => {
+    const agent = mockAgent();
+    let requestBody: Uint8Array | undefined;
+    const completion = (slot: number, correlationId: string) => ({
+      eventId: slotEventId(slot),
+      runId: RUN_ID,
+      eventType: 'wait_completed',
+      correlationId,
+      createdAt: CREATED_AT,
+    });
+    agent
+      .get(ORIGIN)
+      .intercept({
+        path: `/api/v5/runs/${RUN_ID}/events/batch`,
+        method: 'POST',
+        body: (raw) => {
+          requestBody = new Uint8Array(Buffer.from(raw, 'binary'));
+          return true;
+        },
+      })
+      .reply(
+        200,
+        encode({
+          allocated: 2,
+          events: [{ ...completedEvent, eventId: slotEventId(8) }],
+          results: [
+            { status: 200, event: completion(9, 'wait_a') },
+            { status: 409, error: 'position-lost', message: 'sealed' },
+          ],
+        }),
+        { headers: { 'content-type': 'application/cbor' } }
+      );
+
+    const resumeAt = new Date('2026-08-14T00:00:00.000Z');
+    const result = await createWorkflowRunEventBatch(
+      RUN_ID,
+      ['wait_a', 'wait_b'].map((correlationId) => ({
+        event: {
+          eventType: 'wait_completed' as const,
+          specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+          correlationId,
+          eventData: { resumeAt },
+        },
+      })),
+      { inBand: true, expectedSeqInBand: 4, eventCount: 7 },
+      { token: 'test-token', dispatcher: agent }
+    );
+
+    const frames = decodeBatchFrames(requestBody as Uint8Array);
+    expect(frames.map(({ meta }) => meta.correlationId)).toEqual([
+      'wait_a',
+      'wait_b',
+    ]);
+    for (const { meta, payload } of frames) {
+      expect(payload.byteLength).toBe(0);
+      expect(meta).toMatchObject({
+        eventType: 'wait_completed',
+        resumeAt,
+        occurredAt: expect.any(Date),
+        inBand: true,
+        expectedSeqInBand: 4,
+        maxSlot: 7,
+      });
+    }
+    expect(result.events?.map((event) => event.eventId)).toEqual([
+      slotEventId(8),
+    ]);
+    expect(result.results[0]).toMatchObject({
+      status: 200,
+      event: { eventType: 'wait_completed', correlationId: 'wait_a' },
+    });
+    expect(result.results[1]).toEqual({
+      status: 409,
+      error: 'position-lost',
+      message: 'sealed',
+    });
+  });
+
   it('fails loudly when results length does not match the submitted frames', async () => {
     const agent = mockAgent();
     agent

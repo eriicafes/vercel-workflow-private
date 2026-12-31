@@ -101,6 +101,7 @@ import {
   isTurboFirstDeliveryAgeAdmitted,
   MAX_BATCH_EVENTS,
   MAX_IN_BAND_CREATION_BATCH_BYTES,
+  MAX_IN_BAND_CREATION_BATCH_EVENTS,
   MAX_RUN_AHEAD_RESTARTS,
 } from '../constants.js';
 import {
@@ -216,6 +217,7 @@ import {
 } from './fence-refusals.js';
 import {
   InBandWriter,
+  isAnsweredRefusal,
   newWorldErrorStats,
   OrchestratorSupersededError,
   RESILIENT_START_SNAPSHOT,
@@ -417,6 +419,27 @@ export async function runSpec9Delivery(
   return continuation.handoff && result === undefined
     ? { timeoutSeconds: 0 }
     : result;
+}
+
+/** The `wait_completed` of a due sleep. */
+function waitCompletedEvent(wait: OpenWait) {
+  return {
+    eventType: 'wait_completed' as const,
+    specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
+    correlationId: wait.correlationId,
+    eventData: { resumeAt: wait.resumeAt },
+  };
+}
+
+/**
+ * The sleeps of `due` completed in one batch from `index` on: up to the first
+ * rate limit or lock call, or a full batch. A completion carries no payload,
+ * so the event count bounds the batch's bytes too.
+ */
+function dueSleepsFrom(due: readonly OpenWait[], index: number): OpenWait[] {
+  const next = due.slice(index, index + MAX_IN_BAND_CREATION_BATCH_EVENTS);
+  const end = next.findIndex((wait) => wait.kind !== 'wait');
+  return end === -1 ? next : next.slice(0, end);
 }
 
 /** The events the per-run ceiling counts: every one but a sealed `noop`. */
@@ -1257,6 +1280,69 @@ async function runDelivery(
       },
       (p) => writeInBand(data, p)
     );
+  /**
+   * Whether due sleeps are completed in batches. Only on a World that commits
+   * nothing behind an outcome it refuses (`batchOutcomeBarrier`): completions
+   * written one at a time stop at the first refusal, and a batch must too.
+   * Off for the rest of the delivery once a batch, or an item of one, was
+   * refused, so a World that takes no `wait_completed` in a batch costs one
+   * request.
+   */
+  let batchesWaitCompletions =
+    writer.supportsBatch && world.capabilities?.batchOutcomeBarrier === true;
+  /**
+   * Writes the `wait_completed` of `waits` in one batch, and returns the
+   * result of each one committed, in order, as its own write would have
+   * returned it. The skipped-slot report covers what lies below the whole
+   * block, so it is on the first.
+   *
+   * A refusal is not turned into an error here. The caller writes a wait
+   * with no result on its own, and that write's answer decides, as for any
+   * single write. A failure that leaves the outcome unknown throws, as it
+   * does for a single write.
+   */
+  const completeWaitsInBatch = async (
+    waits: readonly OpenWait[]
+  ): Promise<EventResult[]> => {
+    let batch: EventBatchResult;
+    try {
+      batch = await writer.createBatch(
+        waits.map((wait) => ({ event: waitCompletedEvent(wait) })),
+        { ...slotSnapshot(), requestId }
+      );
+    } catch (error) {
+      if (writer.isStopped || !isAnsweredRefusal(error)) throw error;
+      batchesWaitCompletions = false;
+      runtimeLogger.debug(
+        'Batch of sleep completions refused, completing them one at a time',
+        { workflowRunId: runId, waits: waits.length, error: String(error) }
+      );
+      return [];
+    }
+    const committed: EventResult[] = [];
+    for (const item of batch.results) {
+      if (item.error !== undefined) {
+        batchesWaitCompletions = false;
+        runtimeLogger.debug(
+          'Sleep completion refused in a batch, completing the rest one at a time',
+          {
+            workflowRunId: runId,
+            correlationId: waits[committed.length]?.correlationId,
+            status: item.status,
+            error: item.error,
+          }
+        );
+        break;
+      }
+      committed.push({
+        event: item.event,
+        ...(committed.length === 0
+          ? { events: batch.events, hasMore: batch.hasMore }
+          : {}),
+      } as EventResult);
+    }
+    return committed;
+  };
   /**
    * Full load: replaces the log and adopts its fence snapshot. The read and
    * the adoption run in the writer's queue (`exclusive`): an inline body's
@@ -4710,6 +4796,10 @@ async function runDelivery(
             OpenWait,
             Promise<EventResult | undefined>
           >();
+          // Consecutive due sleeps are completed in batches, and each is
+          // still consumed in order. A batch cannot carry a divergence
+          // recovery's report, so the write that owes it goes out alone.
+          const completedInBatch = new Map<OpenWait, EventResult>();
           for (const [index, wait] of due.entries()) {
             if (
               (wait.kind === 'rate' || wait.kind === 'lock') &&
@@ -4726,18 +4816,28 @@ async function runDelivery(
               }
             }
             wakeUpWaits.delete(wait.correlationId);
+            if (
+              wait.kind === 'wait' &&
+              batchesWaitCompletions &&
+              !completedInBatch.has(wait) &&
+              !replayRecoveryReporter.owesReport
+            ) {
+              const group = dueSleepsFrom(due, index);
+              if (group.length > 1) {
+                const committed = await completeWaitsInBatch(group);
+                for (const [at, result] of committed.entries()) {
+                  completedInBatch.set(group[at] as OpenWait, result);
+                }
+              }
+            }
+            const batched = completedInBatch.get(wait);
+            // As `writeInBand` does with a single write's result.
+            if (batched) absorbWrite(batched);
             const completed =
-              wait.kind === 'rate' || wait.kind === 'lock'
+              batched ??
+              (wait.kind === 'rate' || wait.kind === 'lock'
                 ? await acquiring.get(wait)
-                : await createEvent(
-                    {
-                      eventType: 'wait_completed' as const,
-                      specVersion: SPEC_VERSION_SINGLE_ORCHESTRATOR,
-                      correlationId: wait.correlationId,
-                      eventData: { resumeAt: wait.resumeAt },
-                    },
-                    { requestId }
-                  );
+                : await createEvent(waitCompletedEvent(wait), { requestId }));
             if (completed === undefined) continue;
             if (
               consumeOwnResolvingWrite(
