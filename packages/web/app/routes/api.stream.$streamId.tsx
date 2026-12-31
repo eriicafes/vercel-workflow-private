@@ -1,11 +1,12 @@
 /**
  * Resource route for streaming data.
- * GET /api/stream/:streamId?runId=...&cursor=...
+ * GET /api/stream/:streamId?runId=...&cursor=...&pages=...
  *
  * Uses getStreamChunks (paginated batch API) to fetch chunks.
  * Returns concatenated binary data — deserialization and decryption happen
  * client-side. When `cursor` is provided, only chunks after that position
- * are returned (used for incremental polling).
+ * are returned (used for incremental polling). `pages` limits how many pages
+ * of chunks one response holds; without it the response reads to the end.
  *
  * Response headers:
  *   X-Stream-Cursor         – cursor to send back on the next request
@@ -13,6 +14,8 @@
  *                             that cursor starts; the next request returns
  *                             it again
  *   X-Stream-Done           – "true" when the stream is fully closed
+ *   X-Stream-More           – "true" when `pages` ended the response before
+ *                             the end of the stream
  */
 
 import { readStreamChunksServerAction } from '~/server/workflow-server-actions.server';
@@ -39,13 +42,15 @@ export async function loader({ params, request }: Route.LoaderArgs) {
   }
 
   const cursor = url.searchParams.get('cursor') ?? undefined;
+  const maxPages = Number(url.searchParams.get('pages')) || undefined;
 
   try {
     const result = await readStreamChunksServerAction(
       {},
       streamId,
       runId,
-      cursor
+      cursor,
+      maxPages
     );
 
     if (!('buffer' in result)) {
@@ -55,6 +60,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     const headers: HeadersInit = {
       'Content-Type': 'application/octet-stream',
       'X-Stream-Done': String(result.done),
+      'X-Stream-More': String(result.more),
     };
     if (result.cursor) {
       headers['X-Stream-Cursor'] = result.cursor;

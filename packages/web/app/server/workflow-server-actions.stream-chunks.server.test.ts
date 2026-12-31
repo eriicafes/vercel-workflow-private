@@ -73,15 +73,44 @@ describe('readStreamChunksServerAction', () => {
     expect(result.buffer.subarray(cursorOffset)).toEqual(next.buffer);
   });
 
-  it('sends the offset next to the cursor', async () => {
-    globals[PROVIDED_WORLD_KEY] = streamWorld(1200);
-    const response = await loader({
+  const request = (query: string) =>
+    loader({
       params: { streamId: 'strm' },
-      request: new Request('http://localhost/api/stream/strm?runId=wrun'),
+      request: new Request(`http://localhost/api/stream/strm?${query}`),
     } as unknown as Parameters<typeof loader>[0]);
 
+  it('sends the offset next to the cursor', async () => {
+    globals[PROVIDED_WORLD_KEY] = streamWorld(1200);
+    const response = await request('runId=wrun');
+
+    expect(response.headers.get('X-Stream-More')).toBe('false');
     expect(response.headers.get('X-Stream-Cursor')).toBe('1000');
     expect(response.headers.get('X-Stream-Cursor-Offset')).toBe('2000');
     expect((await response.arrayBuffer()).byteLength).toBe(2400);
+  });
+
+  it.each([
+    { query: 'pages=1', chunks: 500, more: 'true', cursor: '500' },
+    { query: 'pages=2', chunks: 1000, more: 'true', cursor: '1000' },
+    { query: 'pages=2&cursor=500', chunks: 700, more: 'false', cursor: '1000' },
+    { query: 'pages=9', chunks: 1200, more: 'false', cursor: '1000' },
+    { query: 'pages=0', chunks: 1200, more: 'false', cursor: '1000' },
+    { query: 'pages=x', chunks: 1200, more: 'false', cursor: '1000' },
+  ])('limits a response to the pages asked for: $query', async ({
+    query,
+    chunks,
+    more,
+    cursor,
+  }) => {
+    const world = streamWorld(1200);
+    globals[PROVIDED_WORLD_KEY] = world;
+    const response = await request(`runId=wrun&${query}`);
+
+    expect((await response.arrayBuffer()).byteLength).toBe(chunks * 2);
+    expect(response.headers.get('X-Stream-More')).toBe(more);
+    expect(response.headers.get('X-Stream-Cursor')).toBe(cursor);
+    expect(world.streams.getChunks).toHaveBeenCalledTimes(
+      Math.ceil(chunks / 500)
+    );
   });
 });
