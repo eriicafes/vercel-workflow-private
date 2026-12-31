@@ -26,7 +26,7 @@ interface StreamViewerProps {
   chunks: Chunk[];
   isLive: boolean;
   error?: string | null;
-  /** True while the initial stream connection is being established */
+  /** True until the first read ends; `chunks` can already hold its start */
   isLoading?: boolean;
   /** Called when the user scrolls near the rendered end. */
   onScrollEnd?: () => void;
@@ -84,16 +84,21 @@ export function StreamViewer({
 }: StreamViewerProps) {
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const prevChunkCountRef = useRef(0);
+  const wasLoadingRef = useRef(isLoading);
 
   useEffect(() => {
-    if (chunks.length > prevChunkCountRef.current && chunks.length > 0) {
+    // The first read can arrive in parts. Its rows leave the view where it is,
+    // so they can be read while the rest loads; only later ones scroll it.
+    const isFirstRead = isLoading || wasLoadingRef.current;
+    if (chunks.length > prevChunkCountRef.current && !isFirstRead) {
       virtuosoRef.current?.scrollToIndex({
         index: chunks.length - 1,
         align: 'end',
       });
     }
     prevChunkCountRef.current = chunks.length;
-  }, [chunks.length]);
+    wasLoadingRef.current = isLoading;
+  }, [chunks.length, isLoading]);
 
   if (isLoading && chunks.length === 0) {
     return <StreamViewerSkeleton />;
@@ -103,6 +108,9 @@ export function StreamViewer({
     <div className="flex h-full w-full flex-col overflow-hidden bg-background-100">
       {/* Status header */}
       <div className="flex h-10 min-h-10 items-center gap-1.5 border-b border-gray-alpha-400 px-3">
+        {isLoading && (
+          <span className="text-label-12 text-gray-900">Loading more…</span>
+        )}
         {isLive && (
           <>
             <span

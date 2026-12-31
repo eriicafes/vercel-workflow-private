@@ -1306,6 +1306,8 @@ export interface StreamChunksResult {
    * those bytes again, so the client has to skip them.
    */
   cursorOffset: number;
+  /** Whether reading stopped at `maxPages`, with chunks after `cursor` left */
+  more: boolean;
   /** Whether the stream is fully closed (no more chunks will ever be written) */
   done: boolean;
 }
@@ -1317,12 +1319,15 @@ export interface StreamChunksResult {
  * returned — used for incremental polling so previously-seen data is
  * never re-transferred. Returns a `cursor` the client passes back on
  * the next request.
+ *
+ * Reads to the end of the stream, or at most `maxPages` pages.
  */
 export async function readStreamChunksServerAction(
   env: EnvMap,
   streamId: string,
   runId: string,
-  startCursor?: string
+  startCursor?: string,
+  maxPages = Number.POSITIVE_INFINITY
 ): Promise<StreamChunksResult | ServerActionError> {
   try {
     const world = await getWorldFromEnv(env);
@@ -1336,6 +1341,7 @@ export async function readStreamChunksServerAction(
     let resumeCursor: string | null = startCursor ?? null;
     let totalSize = 0;
     let cursorOffset = 0;
+    let pagesRead = 0;
 
     do {
       const result = await world.streams.getChunks(runId, streamId, {
@@ -1354,7 +1360,8 @@ export async function readStreamChunksServerAction(
         cursorOffset = totalSize;
       }
       pageCursor = result.cursor ?? undefined;
-    } while (pageCursor);
+      pagesRead++;
+    } while (pageCursor && pagesRead < maxPages);
 
     const body = new Uint8Array(totalSize);
     let offset = 0;
@@ -1368,6 +1375,7 @@ export async function readStreamChunksServerAction(
       cursor: resumeCursor,
       cursorOffset,
       done: streamDone,
+      more: pageCursor !== undefined,
     };
   } catch (error) {
     const actionError = createServerActionError(

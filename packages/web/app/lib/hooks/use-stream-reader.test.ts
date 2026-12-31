@@ -68,6 +68,7 @@ function mockStreamResponse(payload: Uint8Array) {
     cursor: null,
     cursorOffset: 0,
     done: true,
+    more: false,
   });
 }
 
@@ -87,6 +88,7 @@ function emptyStreamResponse(done: boolean): StreamResponse {
     cursor: null,
     cursorOffset: 0,
     done,
+    more: false,
   };
 }
 
@@ -201,6 +203,7 @@ describe('useStreamReader status', () => {
       cursor: null,
       cursorOffset: 0,
       done: true,
+      more: false,
     });
     const { result } = renderHook(() =>
       useStreamReader(env, 'image', 'run-1', null, 'completed')
@@ -228,6 +231,7 @@ describe('useStreamReader status', () => {
       cursor: 'storage-cursor',
       cursorOffset: 0,
       done,
+      more: false,
     });
     vi.mocked(readStream)
       .mockResolvedValueOnce(response(partial, false))
@@ -266,6 +270,7 @@ describe('useStreamReader status', () => {
       cursor: null,
       cursorOffset: 0,
       done: false,
+      more: false,
     }));
     const { result } = renderHook(() =>
       useStreamReader(env, 'image', 'run-1', null, 'running')
@@ -298,6 +303,7 @@ describe('useStreamReader status', () => {
       cursor: null,
       cursorOffset: 0,
       done: true,
+      more: false,
     });
     const { result } = renderHook(() =>
       useStreamReader(env, 'stream', 'run-1', null, 'completed')
@@ -358,7 +364,7 @@ describe('useStreamReader status', () => {
   });
 });
 
-describe('useStreamReader polling a stream of several pages', () => {
+describe('useStreamReader reading a stream of several pages', () => {
   const PAGE_SIZE = 4;
   const text = (value: string) => new TextEncoder().encode(value);
   const plainFrame = (value: number) =>
@@ -381,14 +387,26 @@ describe('useStreamReader polling a stream of several pages', () => {
     vi.unstubAllGlobals();
   });
 
-  /** Answers like the stream route: every page from `cursor` in one body. */
-  function serveChunks(stored: Uint8Array[]) {
+  /**
+   * Answers like the stream route: the pages from `cursor` in one body, at
+   * most `maxPages` of them. `beforeReply` can hold or fail a request.
+   */
+  function serveChunks(
+    stored: Uint8Array[],
+    done = false,
+    beforeReply?: (request: number) => Promise<void> | void
+  ) {
+    let requests = 0;
     vi.mocked(readStream).mockImplementation(
-      async (_env, _streamId, _runId, _signal, cursor) => {
+      async (_env, _streamId, _runId, _signal, cursor, maxPages = Infinity) => {
+        await beforeReply?.(++requests);
         const start = Number(cursor ?? 0);
-        const parts = stored.slice(start);
-        const lastPage =
-          Math.floor(Math.max(0, parts.length - 1) / PAGE_SIZE) * PAGE_SIZE;
+        const rest = stored.slice(start);
+        const parts = rest.slice(0, maxPages * PAGE_SIZE);
+        const more = parts.length < rest.length;
+        const next = more
+          ? parts.length
+          : Math.floor(Math.max(0, parts.length - 1) / PAGE_SIZE) * PAGE_SIZE;
         return {
           body: new ReadableStream<Uint8Array>({
             start(controller) {
@@ -399,11 +417,12 @@ describe('useStreamReader polling a stream of several pages', () => {
               controller.close();
             },
           }),
-          cursor: lastPage > 0 ? String(start + lastPage) : (cursor ?? null),
+          cursor: next > 0 ? String(start + next) : (cursor ?? null),
           cursorOffset: parts
-            .slice(0, lastPage)
+            .slice(0, next)
             .reduce((size, part) => size + part.length, 0),
-          done: false,
+          done,
+          more,
         };
       }
     );
@@ -491,5 +510,144 @@ describe('useStreamReader polling a stream of several pages', () => {
       ['b'].map(line),
     ]);
     expect(values).toEqual(['first', 'second', 'third', 'fourth', 'a', 'b']);
+  });
+
+  /** Holds every request after the first until `release` is called. */
+  function holdRequests() {
+    let release: () => void = () => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return {
+      release,
+      wait: (request: number) => (request > 1 ? held : undefined),
+    };
+  }
+
+  const renderClosed = (key?: Uint8Array) =>
+    renderHook(() =>
+      useStreamReader(env, 'strm_test_user', 'wrun_test', key, 'completed')
+    );
+
+  it('shows the first page while the rest loads, in few requests', async () => {
+    vi.useRealTimers();
+    const frames = Array.from({ length: 40 }, (_, i) => plainFrame(i + 1));
+    const { release, wait } = holdRequests();
+    serveChunks(frames, true, wait);
+    const { result } = renderClosed();
+
+    await waitFor(() => expect(result.current.chunks).toHaveLength(PAGE_SIZE));
+    expect(result.current.isInitialLoading).toBe(true);
+    const firstRow = result.current.chunks[0];
+
+    release();
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false));
+    expect(result.current.chunks.map(({ value }) => value)).toEqual(
+      frames.map((_, i) => i + 1)
+    );
+    expect(result.current.chunks[0]).toBe(firstRow);
+    expect(
+      vi.mocked(readStream).mock.calls.map(([, , , , ...rest]) => rest)
+    ).toEqual([
+      [undefined, 1],
+      ['4', 2],
+      ['12', 4],
+      ['28', 8],
+    ]);
+  });
+
+  it('joins frames, lines and characters cut by a page', async () => {
+    vi.useRealTimers();
+    const encoded = [1, 2, 3, 4, 5, 6].map(plainFrame);
+    const legacy = text('{"a":1}\nlove \u2764 you\nlast one\n\u2764');
+    const joined = Uint8Array.from(encoded.flatMap((part) => [...part]));
+    for (const [bytes, expected] of [
+      [joined, [1, 2, 3, 4, 5, 6]],
+      [legacy, [{ a: 1 }, 'love \u2764 you', 'last one', '\u2764']],
+    ] as const) {
+      // Every size of chunk moves the page boundaries elsewhere.
+      for (const size of [1, 2, 3, 5]) {
+        const parts: Uint8Array[] = [];
+        for (let i = 0; i < bytes.length; i += size)
+          parts.push(bytes.slice(i, i + size));
+        serveChunks(parts, true);
+        const { result, unmount } = renderClosed();
+        await waitFor(() =>
+          expect(result.current.isInitialLoading).toBe(false)
+        );
+        expect(result.current.chunks.map(({ value }) => value)).toEqual(
+          expected
+        );
+        unmount();
+      }
+    }
+  });
+
+  it('shows an image only once it is complete', async () => {
+    vi.useRealTimers();
+    const image = Uint8Array.from([
+      ...[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+      ...Array.from({ length: 30 }, (_, i) => i),
+    ]);
+    const parts = Array.from({ length: 19 }, (_, i) =>
+      image.slice(i * 2, i * 2 + 2)
+    );
+    const shown: unknown[] = [];
+    serveChunks(parts, true);
+    const { result } = renderHook(() => {
+      const state = useStreamReader(env, 'image', 'run-1', null, 'completed');
+      shown.push(...state.chunks.map(({ value }) => value));
+      return state;
+    });
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false));
+    expect(shown.length).toBeGreaterThan(0);
+    for (const value of shown) expect(value).toEqual(image);
+  });
+
+  it('asks to decrypt after the first page of an encrypted stream', async () => {
+    vi.useRealTimers();
+    const packet = frame(await encryptedPacket('symmetric'));
+    serveChunks(
+      Array.from({ length: 40 }, () => packet),
+      true
+    );
+    const { result } = renderClosed();
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false));
+    expect(result.current.error).toContain('Click Decrypt');
+    expect(result.current.chunks).toEqual([]);
+    expect(readStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a request that fails after rows were shown', async () => {
+    vi.useRealTimers();
+    serveChunks(
+      Array.from({ length: 40 }, (_, i) => plainFrame(i + 1)),
+      true,
+      (request) => {
+        if (request === 3) throw new Error('connection lost');
+      }
+    );
+    const { result } = renderClosed();
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false));
+    expect(result.current.error).toBe('connection lost');
+    expect(result.current.isLive).toBe(false);
+  });
+
+  it('stops requesting pages after unmount', async () => {
+    vi.useRealTimers();
+    const { release, wait } = holdRequests();
+    serveChunks(
+      Array.from({ length: 40 }, (_, i) => plainFrame(i + 1)),
+      true,
+      wait
+    );
+    const { result, unmount } = renderClosed();
+    await waitFor(() => expect(readStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(result.current.chunks).toHaveLength(PAGE_SIZE));
+    unmount();
+    release();
+    await realDelay(30);
+    expect(readStream).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(readStream).mock.calls[1][3]?.aborted).toBe(true);
   });
 });

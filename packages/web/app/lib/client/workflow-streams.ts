@@ -25,6 +25,8 @@ export interface StreamResponse {
   cursorOffset: number;
   /** Whether the stream is fully closed (no new chunks will arrive) */
   done: boolean;
+  /** Whether `maxPages` ended the body early: read on from `cursor` */
+  more: boolean;
 }
 
 export async function readStream(
@@ -32,12 +34,16 @@ export async function readStream(
   streamId: string,
   runId: string,
   signal?: AbortSignal,
-  cursor?: string | null
+  cursor?: string | null,
+  maxPages?: number
 ): Promise<StreamResponse> {
   try {
     const params = new URLSearchParams({ runId });
     if (cursor) {
       params.set('cursor', cursor);
+    }
+    if (maxPages) {
+      params.set('pages', String(maxPages));
     }
     const url = `${apiBase()}/api/stream/${encodeURIComponent(streamId)}?${params.toString()}`;
     const response = await fetch(url, { signal });
@@ -72,6 +78,8 @@ export async function readStream(
       // Absent from an older server: the whole body counts as the overlap.
       cursorOffset: Number(response.headers.get('X-Stream-Cursor-Offset')) || 0,
       done: streamDone,
+      // Absent from an older server, which always reads to the end.
+      more: response.headers.get('X-Stream-More') === 'true',
     };
   } catch (error) {
     if (error instanceof WorkflowWebAPIError) {

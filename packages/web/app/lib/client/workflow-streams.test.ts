@@ -108,8 +108,24 @@ describe('readStream', () => {
     expect(result.done).toBe(true);
     expect(result.cursor).toBeNull();
     expect(result.cursorOffset).toBe(0);
+    expect(result.more).toBe(false);
     expect(globalThis.fetch).toHaveBeenCalledWith(
       '/api/stream/stream-1?runId=run-1&cursor=cur_xyz',
+      expect.any(Object)
+    );
+  });
+
+  it('asks for a number of pages and says when more follow', async () => {
+    mockFetchResponse({
+      ok: true,
+      body: new ReadableStream(),
+      headers: { 'X-Stream-Cursor': 'next', 'X-Stream-More': 'true' },
+    });
+
+    const result = await readStream(env, 's', 'run-1', undefined, null, 2);
+    expect(result.more).toBe(true);
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      '/api/stream/s?runId=run-1&pages=2',
       expect.any(Object)
     );
   });
