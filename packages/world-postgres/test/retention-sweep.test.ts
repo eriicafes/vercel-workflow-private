@@ -773,6 +773,51 @@ describe('retention sweep', () => {
       expect(chunks.data.map((chunk) => [...chunk.data])).toEqual([[]]);
     });
 
+    it('keeps the streams of other runs readable once a run is swept', async () => {
+      const swept = await seedRun({ finishedAgoMs: 2 * DAY_MS });
+      const deleted = await seedRun();
+      const live = await seedRun({ finish: false });
+      const name = `live-${live.runId}`;
+      await streamer.streams.write(live.runId, name, new Uint8Array([1]));
+      expect(
+        (
+          await sweepRetention(
+            drizzle,
+            { metadataRetentionMs: DAY_MS },
+            'workflow_'
+          )
+        ).runsDeleted
+      ).toBe(1);
+      await runs.deleteDataMany?.({ runIds: [deleted.runId] });
+
+      // Put chunks of the two deleted runs beside the live one's, directly
+      // since a write would refuse them. Each chunk answers for its own run.
+      for (const [runId, byte] of [
+        [swept.runId, 2],
+        [deleted.runId, 3],
+      ] as const) {
+        await pool.query(
+          `INSERT INTO workflow.workflow_stream_chunks(id, stream_id, run_id, data, eof)
+           VALUES ($1, $2, $3, $4, false)`,
+          [`chnk_${ulid()}`, name, runId, Buffer.from([byte])]
+        );
+      }
+
+      const page = await streamer.streams.getChunks(live.runId, name);
+      expect(
+        page.data.map((chunk) => [...chunk.data]).filter((bytes) => bytes[0])
+      ).toEqual([[1]]);
+      expect(page.data).toHaveLength(3);
+
+      // `get()` reads the stored chunks, then follows new ones: two queries.
+      const reader = (await streamer.streams.get(live.runId, name)).getReader();
+      expect([...((await reader.read()).value ?? [])]).toEqual([1]);
+      const next = reader.read();
+      await streamer.streams.write(live.runId, name, new Uint8Array([4]));
+      expect([...((await next).value ?? [])]).toEqual([4]);
+      await reader.cancel();
+    });
+
     it('keeps writing streams of a run with no row that was never swept', async () => {
       const runId = `wrun_${ulid()}`;
       const name = `standalone-${runId}`;
