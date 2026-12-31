@@ -46,6 +46,56 @@ import * as active from './workflows/active';
     expect(extractImportSignature(source)).toBe('./workflows/active');
   });
 
+  test('finds the same side-effect imports whatever whitespace precedes them', () => {
+    // The plain form of the pattern, which is quadratic on blank lines.
+    const reference = /(?:^|[;\n])\s*import\s+['"]([^'"]+)['"]/g;
+    const tokens = [
+      '\n',
+      '\r\n',
+      ' ',
+      '\u2028',
+      ';',
+      'x',
+      `import './a'`,
+      `import\n"./b"`,
+    ];
+    let sources = [''];
+    for (let length = 1; length <= 5; length++) {
+      sources = sources.flatMap((source) =>
+        tokens.map((token) => source + token)
+      );
+      const mismatches = sources.filter((source) => {
+        const expected = new Set(
+          [...source.matchAll(reference)].map((match) => match[1])
+        );
+        return (
+          extractImportSignature(source) !== [...expected].sort().join('\n')
+        );
+      });
+      expect(mismatches).toEqual([]);
+    }
+  });
+
+  test('snapshots a file with a very long comment in linear time', () => {
+    const source = `import './before';
+/*
+${'  A line of a long comment, such as a schema or commented-out code.\n'.repeat(40_000)}*/
+export const value = 1;
+import './after';
+`;
+
+    const start = performance.now();
+    const snapshot = createSourceSnapshotFromSource(
+      source,
+      detectWorkflowPatterns
+    );
+
+    expect(snapshot.importSignature).toBe('./after\n./before');
+    // Takes well under a second. Rescanning the blanked comment from each of
+    // its newlines takes most of a minute.
+    expect(performance.now() - start).toBeLessThan(10_000);
+  }, 120_000);
+
   test('ignores workflow definitions inside comments', () => {
     const snapshot = createSourceSnapshotFromSource(
       `

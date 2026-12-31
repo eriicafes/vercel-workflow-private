@@ -76,7 +76,9 @@ const NODE_BUILTIN_SPECIFIERS = new Set([
 ]);
 const IMPORT_SPECIFIER_PATTERNS = [
   /\bfrom\s+['"]([^'"]+)['"]/g,
-  /(?:^|[;\n])\s*import\s+['"]([^'"]+)['"]/g,
+  // Not `\s*` after the newline: comments and template text are blanked to
+  // newlines first, and every newline would rescan the rest of the blank block.
+  /(?:^|[;\n])[^\S\n]*import\s+['"]([^'"]+)['"]/g,
   /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
   /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
 ];

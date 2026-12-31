@@ -38,7 +38,9 @@ export type SourcePatternDetector = (source: string) => {
 
 const importSpecifierPatterns = [
   /\bfrom\s+['"]([^'"]+)['"]/g,
-  /(?:^|[;\n])\s*import\s+['"]([^'"]+)['"]/g,
+  // Not `\s*` after the newline: comments are blanked to newlines first, and
+  // every newline would rescan the rest of the blank block.
+  /(?:^|[;\n])[^\S\n]*import\s+['"]([^'"]+)['"]/g,
   /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
   /\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)/g,
 ];

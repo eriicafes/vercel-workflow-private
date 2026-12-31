@@ -1345,6 +1345,75 @@ export const allWorkflows = {
     );
   });
 
+  it('follows side-effect imports whatever whitespace precedes them', async () => {
+    const entryFile = join(testRoot, 'src', 'entry.ts');
+    const prefixes = [
+      '', // start of the file
+      '\n',
+      '\n\n\n',
+      '\r\n\r\n',
+      '\n  \t\n  \t',
+      ';',
+      ';  ',
+      '; \n\n ',
+      '\n/* comment\n\n */ ',
+      '\n// comment\n\n',
+    ];
+    const importedFiles = prefixes.map((_, index) =>
+      join(testRoot, 'src', `imported-${index}.ts`)
+    );
+    for (const file of importedFiles) {
+      writeFile(file, 'export {};\n');
+    }
+    writeFile(
+      entryFile,
+      prefixes
+        .map((prefix, index) => `${prefix}import './imported-${index}'`)
+        .join('')
+    );
+
+    const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+      [entryFile],
+      join(testRoot, 'out')
+    );
+
+    expect(discovered.discoveredFiles).toEqual(
+      new Set([entryFile, ...importedFiles].map(normalize))
+    );
+  });
+
+  it.each([
+    ['comment', '/*\n', '*/ export const text = 1;'],
+    ['template literal', 'export const text = `\n', '`;'],
+  ])(
+    'scans a very long %s in linear time',
+    async (_, open, close) => {
+      const entryFile = join(testRoot, 'src', 'entry.ts');
+      const importedFile = join(testRoot, 'src', 'imported.ts');
+      writeFile(
+        entryFile,
+        `${open}${'  A line of a schema, a prompt, or commented-out code.\n'.repeat(40_000)}${close}
+import './imported';
+`
+      );
+      writeFile(importedFile, 'export {};\n');
+
+      const start = performance.now();
+      const discovered = await createBuilder(testRoot).discoverEntriesPublic(
+        [entryFile],
+        join(testRoot, 'out')
+      );
+
+      expect(discovered.discoveredFiles).toEqual(
+        new Set([entryFile, importedFile].map(normalize))
+      );
+      // Takes well under a second. Rescanning the blanked text from each of its
+      // newlines takes most of a minute.
+      expect(performance.now() - start).toBeLessThan(10_000);
+    },
+    120_000
+  );
+
   it('does not treat regex literals as comments', async () => {
     const entryFile = join(testRoot, 'src', 'entry.ts');
     const registryFile = join(testRoot, 'src', '_workflows.ts');
