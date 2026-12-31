@@ -173,3 +173,90 @@ describe('stripInlineSourceMap on webpack-dev-shaped bundles', () => {
     expect(stripInlineSourceMap(code)).toBe(code);
   });
 });
+
+describe('stripInlineSourceMap payload scan', () => {
+  const MARKER = '//# sourceMappingURL=data:application/json;base64,';
+
+  /** The definition of a trailing inline map, one character at a time. */
+  function stripByCharacter(code: string): string {
+    const idx = code.lastIndexOf(MARKER);
+    if (idx === -1) return code;
+    const payloadStart = idx + MARKER.length;
+    let i = payloadStart;
+    while (
+      i < code.length &&
+      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/='.includes(
+        code[i]
+      )
+    ) {
+      i++;
+    }
+    if (i === payloadStart) return code;
+    while (i < code.length) {
+      if (!' \t\n\r'.includes(code[i])) return code;
+      i++;
+    }
+    return code.slice(0, idx);
+  }
+
+  it('ends the payload at every character outside the base64 alphabet', () => {
+    for (let unit = 0; unit <= 0xffff; unit++) {
+      const code = `a;\n${MARKER}Zm9v${String.fromCharCode(unit)}`;
+      if (stripInlineSourceMap(code) !== stripByCharacter(code)) {
+        expect.fail(`differs for code unit 0x${unit.toString(16)}`);
+      }
+    }
+  });
+
+  it('matches the character-by-character definition on generated bundles', () => {
+    const pieces = [
+      MARKER,
+      MARKER,
+      `"${MARKER}Zm9v"`,
+      MARKER.slice(0, -1),
+      MARKER.slice(1),
+      '//# sourceMappingURL=bundle.js.map',
+      'Zm9v',
+      'Zm9vYg==',
+      '=',
+      '+/',
+      '-_',
+      'const x = 1;',
+      ',',
+      '\n',
+      '\r\n',
+      ' ',
+      '\t',
+      '\v',
+      '\f',
+      '\0',
+      '\u00a0',
+      '\u2028',
+      '\ufeff',
+      '\u4e00',
+      '\ud83d\ude00',
+      '\ud83d',
+    ];
+    // Deterministic LCG, so a failure reproduces.
+    let seed = 1;
+    const next = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor((seed / 2 ** 32) * bound);
+    };
+    let stripped = 0;
+    for (let i = 0; i < 50_000; i++) {
+      let code = '';
+      for (let n = next(9); n > 0; n--) code += pieces[next(pieces.length)];
+      // Half the bundles end in a map, possibly with trailing text.
+      if (next(2)) code += `${MARKER}Zm9v${pieces[next(pieces.length)]}`;
+      const expected = stripByCharacter(code);
+      if (expected !== code) stripped++;
+      if (stripInlineSourceMap(code) !== expected) {
+        expect.fail(`differs for ${JSON.stringify(code)}`);
+      }
+    }
+    // Both outcomes are well represented in the generated inputs.
+    expect(stripped).toBeGreaterThan(5_000);
+    expect(stripped).toBeLessThan(45_000);
+  });
+});
