@@ -218,6 +218,7 @@ export class HeldWorkflow {
   private readonly identities = new FrozenIdentities();
   private reducers: Record<string, any> = {};
 
+  /** The workflow's `Math.random`, which the core catches up on. */
   private random: RunRandom | undefined;
 
   /** The workflow's source, which its failures' stacks are mapped to. */
