@@ -1,7 +1,13 @@
 'use client';
 
 import { parseStepName, parseWorkflowName } from '@workflow/utils/parse-name';
-import { type ReactNode, type RefObject, useCallback, useMemo } from 'react';
+import {
+  memo,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useMemo,
+} from 'react';
 import { filterSpanRawEvents } from '../../../lib/trace-builder';
 import { ErrorBoundary } from '../../error-boundary';
 import {
@@ -46,8 +52,12 @@ function useSelectedSpanInfo(): SelectedSpanInfo | null {
  *
  * Always mounted (it renders null without a selection) and holds the panel
  * width, so the width survives closing and reopening within a session.
+ *
+ * Memoized because the viewer re-renders on every pointer move and zoom frame,
+ * and a large payload makes this subtree expensive: keep its props stable.
+ * Marked pure so pages without the trace viewer can still drop this module.
  */
-export function TraceDetailPanel({
+export const TraceDetailPanel = /* @__PURE__ */ memo(function TraceDetailPanel({
   containerRef,
   onNavigateToSpan,
   onClose,
@@ -140,4 +150,4 @@ export function TraceDetailPanel({
       </ErrorBoundary>
     </DetailPanelShell>
   );
-}
+});
