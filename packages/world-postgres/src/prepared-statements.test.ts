@@ -44,6 +44,7 @@ describe('storage preparedStatements option', () => {
 
     expect(prepareCalls).toEqual([
       'workflow_runs_get',
+      'workflow_runs_get_without_data',
       'events_get_run_for_validation',
       'events_get_step_for_validation',
       'events_get_hook_by_token',

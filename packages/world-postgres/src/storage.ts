@@ -1177,6 +1177,67 @@ function deserializeStepError(step: any): Step {
 }
 
 /**
+ * A run's output column, read only when the run is not completed.
+ * `WorkflowRunSchema` allows an output on completed runs only, so the column is
+ * NULL for every valid row, and a row that has one still fails validation.
+ */
+function outputUnlessCompleted(
+  column: typeof Schema.runs.output | typeof Schema.runs.outputJson
+): SQL<SerializedContent | null> {
+  return sql<SerializedContent | null>`case when ${Schema.runs.status} <> 'completed' then ${column} end`.mapWith(
+    column
+  );
+}
+
+/**
+ * The columns to select for `resolveData: 'none'`: every column of the table,
+ * with the payloads that `filterRunData`, `filterStepData` and
+ * `filterHookData` drop read as NULL. Payloads can be megabytes per row, and
+ * Postgres does not fetch a large value from disk unless the query reads it.
+ * The result keeps the shape of a full row, so both are parsed the same way.
+ */
+const runColumnsWithoutData = {
+  ...getTableColumns(Schema.runs),
+  input: sql<SerializedContent | null>`null`,
+  inputJson: sql<SerializedContent | null>`null`,
+  dynamicWorkflowCode: sql<SerializedData | null>`null`,
+  output: outputUnlessCompleted(Schema.runs.output),
+  outputJson: outputUnlessCompleted(Schema.runs.outputJson),
+};
+
+const stepColumnsWithoutData = {
+  ...getTableColumns(Schema.steps),
+  input: sql<SerializedContent | null>`null`,
+  inputJson: sql<SerializedContent | null>`null`,
+  output: sql<SerializedContent | null>`null`,
+  outputJson: sql<SerializedContent | null>`null`,
+};
+
+const hookColumnsWithoutData = {
+  ...getTableColumns(Schema.hooks),
+  metadata: sql<SerializedContent | null>`null`,
+  metadataJson: sql<SerializedContent | null>`null`,
+};
+
+function runColumns(resolveData: ResolveData) {
+  return resolveData === 'none'
+    ? runColumnsWithoutData
+    : getTableColumns(Schema.runs);
+}
+
+function stepColumns(resolveData: ResolveData) {
+  return resolveData === 'none'
+    ? stepColumnsWithoutData
+    : getTableColumns(Schema.steps);
+}
+
+function hookColumns(resolveData: ResolveData) {
+  return resolveData === 'none'
+    ? hookColumnsWithoutData
+    : getTableColumns(Schema.hooks);
+}
+
+/**
  * `runs.list`, optionally narrowed by an extra predicate that callers of the
  * public interface never see.
  *
@@ -1192,6 +1253,7 @@ function createRunsList(
 ): Storage['runs']['list'] {
   const { runs } = Schema;
   return (async (params) => {
+    const resolveData = params?.resolveData ?? 'all';
     const limit = params?.pagination?.limit ?? 20;
     const fromCursor = params?.pagination?.cursor;
     // Run ids are ULIDs, so id order is creation order.
@@ -1200,7 +1262,7 @@ function createRunsList(
     const cursorFn = sortOrder === 'asc' ? gt : lt;
 
     const all = await drizzle
-      .select()
+      .select(runColumns(resolveData))
       .from(runs)
       .where(
         and(
@@ -1217,7 +1279,6 @@ function createRunsList(
     const values = all.slice(0, limit);
     const hasMore = all.length > limit;
 
-    const resolveData = params?.resolveData ?? 'all';
     return {
       data: values.flatMap((v) => {
         v.output ||= v.outputJson;
@@ -1345,20 +1406,35 @@ export function createRunsStorage(
 ): Storage['runs'] {
   const { runs } = Schema;
   const usePrepared = options.preparedStatements !== false;
-  const get = usePrepared
-    ? drizzle
-        .select()
-        .from(runs)
-        .where(eq(runs.runId, sql.placeholder('id')))
-        .limit(1)
-        .prepare('workflow_runs_get')
-    : {
-        execute: ({ id }: { id: string }) =>
-          drizzle.select().from(runs).where(eq(runs.runId, id)).limit(1),
-      };
+  const prepareGet = (resolveData: ResolveData, name: string) => {
+    const columns = runColumns(resolveData);
+    return usePrepared
+      ? drizzle
+          .select(columns)
+          .from(runs)
+          .where(eq(runs.runId, sql.placeholder('id')))
+          .limit(1)
+          .prepare(name)
+      : {
+          execute: ({ id }: { id: string }) =>
+            drizzle
+              .select(columns)
+              .from(runs)
+              .where(eq(runs.runId, id))
+              .limit(1),
+        };
+  };
+  const get = prepareGet('all', 'workflow_runs_get');
+  const getWithoutData = prepareGet('none', 'workflow_runs_get_without_data');
 
   const getRun = (async (id, params) => {
-    const [value] = await get.execute({ id });
+    const resolveData = params?.resolveData ?? 'all';
+    const [value] = await (resolveData === 'none'
+      ? getWithoutData
+      : get
+    ).execute({
+      id,
+    });
     if (!value) {
       throw new WorkflowRunNotFoundError(id);
     }
@@ -1368,7 +1444,6 @@ export function createRunsStorage(
     value.error ||= parseErrorJson(value.errorJson);
     const deserialized = deserializeRunError(compact(value));
     const parsed = WorkflowRunSchema.parse(deserialized);
-    const resolveData = params?.resolveData ?? 'all';
     return filterRunData(parsed, resolveData);
   }) as Storage['runs']['get'];
 
@@ -1407,11 +1482,11 @@ export function createRunsStorage(
         return [];
       }
 
+      const resolveData = params?.resolveData ?? 'all';
       const values = await drizzle
-        .select()
+        .select(runColumns(resolveData))
         .from(runs)
         .where(inArray(runs.runId, uniqueIds));
-      const resolveData = params?.resolveData ?? 'all';
       const runsById = new Map(
         values.map((value) => {
           value.output ||= value.outputJson;
@@ -5088,8 +5163,9 @@ export function createHooksStorage(
 
   return {
     async get(hookId, params) {
+      const resolveData = params?.resolveData ?? 'all';
       const [value] = await drizzle
-        .select()
+        .select(hookColumns(resolveData))
         .from(hooks)
         .where(and(eq(hooks.hookId, hookId), available))
         .limit(1);
@@ -5099,7 +5175,6 @@ export function createHooksStorage(
       value.metadata ||= value.metadataJson;
       const parsed = HookSchema.parse(compact(value));
       parsed.isWebhook ??= true;
-      const resolveData = params?.resolveData ?? 'all';
       return filterHookData(parsed, resolveData);
     },
     async getByToken(token, params) {
@@ -5114,13 +5189,14 @@ export function createHooksStorage(
       return filterHookData(parsed, resolveData);
     },
     async list(params: ListHooksParams) {
+      const resolveData = params?.resolveData ?? 'all';
       const limit = params?.pagination?.limit ?? 100;
       const fromCursor = params?.pagination?.cursor;
       const sortOrder = params?.pagination?.sortOrder ?? 'asc';
       const orderFn = sortOrder === 'asc' ? asc : desc;
       const cursorFn = sortOrder === 'asc' ? gt : lt;
       const all = await drizzle
-        .select()
+        .select(hookColumns(resolveData))
         .from(hooks)
         .where(
           and(
@@ -5134,7 +5210,6 @@ export function createHooksStorage(
       const values = all.slice(0, limit);
       const hasMore = all.length > limit;
 
-      const resolveData = params?.resolveData ?? 'all';
       return {
         data: values.map((v) => {
           v.metadata ||= v.metadataJson;
@@ -5153,8 +5228,9 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
 
   return {
     get: (async (runId, stepId, params) => {
+      const resolveData = params?.resolveData ?? 'all';
       const [value] = await drizzle
-        .select()
+        .select(stepColumns(resolveData))
         .from(steps)
         .where(and(eq(steps.runId, runId), eq(steps.stepId, stepId)))
         .limit(1);
@@ -5167,10 +5243,10 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
       value.error ||= parseErrorJson(value.errorJson);
       const deserialized = deserializeStepError(compact(value));
       const parsed = StepSchema.parse(deserialized);
-      const resolveData = params?.resolveData ?? 'all';
       return filterStepData(parsed, resolveData);
     }) as Storage['steps']['get'],
     list: (async (params) => {
+      const resolveData = params?.resolveData ?? 'all';
       const limit = params?.pagination?.limit ?? 20;
       const fromCursor = params?.pagination?.cursor;
       // Step ids are `step_<ulid>`, so id order is creation order.
@@ -5179,7 +5255,7 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
       const cursorFn = sortOrder === 'asc' ? gt : lt;
 
       const all = await drizzle
-        .select()
+        .select(stepColumns(resolveData))
         .from(steps)
         .where(
           and(
@@ -5192,7 +5268,6 @@ export function createStepsStorage(drizzle: Drizzle): Storage['steps'] {
       const values = all.slice(0, limit);
       const hasMore = all.length > limit;
 
-      const resolveData = params?.resolveData ?? 'all';
       return {
         data: values.map((v) => {
           v.output ||= v.outputJson;
