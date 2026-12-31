@@ -170,6 +170,12 @@ The bytes go through the modules the JavaScript orchestrator uses: the snapshot 
 
 [[packages/core/src/native/quickjs-checkpoint.test.ts]] alternates deliveries of one run between the JavaScript orchestrator and the native core, stored and parked, encrypted or not, and compares the results with a run on the JavaScript orchestrator alone.
 
+## Random values on the native core
+
+A workflow on `node:vm` draws `Math.random` in JavaScript through [[packages/core/src/native/random.ts#RunRandom]], while the native core draws the run's IDs, hook tokens and `crypto` values from the same seeded stream.
+
+The sandbox's generator starts from the core's seed. Before each command, [[packages/core/src/native/random.ts#RunRandom#settle]] moves the core past the values JavaScript drew. The first value after a command comes from the core, and the local generator moves to its position. Values and IDs therefore match the JavaScript orchestrator's.
+
 ## Architecture notes
 
 These notes describe shared runtime state, observability data and trace propagation constraints.
