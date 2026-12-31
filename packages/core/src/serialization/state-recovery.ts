@@ -12,6 +12,9 @@ import {
 
 const MAX_PAGES = 1000;
 const MAX_BYTES = 256 * 1024 * 1024;
+const PAGE_EVENTS = 1000;
+/** State is often made early in a run, so `untilRead` starts with fewer events. */
+const FIRST_PAGE_EVENTS = 100;
 
 /**
  * Reading the run's log to rebuild frozen state failed for a reason that
@@ -58,11 +61,16 @@ async function read<T>(what: string, fetch: () => Promise<T>): Promise<T> {
  * invocation). Reads the run input, hook payloads and step outputs, never step
  * inputs, and runs no workflow code. Called only when the input refers to
  * records a fresh context lacks.
+ *
+ * With `untilRead`, stops once the log read so far holds everything `data`
+ * refers to. Such a context serves that one input only: a caller that keeps it
+ * for later inputs or records needs the whole log.
  */
 export async function recoverStateContext(
   runId: string,
   key: PayloadKey | undefined,
-  data: unknown
+  data: unknown,
+  { untilRead = false }: { untilRead?: boolean } = {}
 ): Promise<StateContext | undefined> {
   if (!(data instanceof Uint8Array) || peekFormatPrefix(data) !== 'devl')
     return undefined;
@@ -98,20 +106,29 @@ export async function recoverStateContext(
       source
     );
   };
+  const input = decodeFormatPrefix(data).payload;
+  const readEvents = (cursor: string | undefined, limit: number) =>
+    read('events', () =>
+      world.events.list({
+        runId,
+        resolveData: 'skip-step-inputs',
+        pagination: { cursor, sortOrder: 'asc', limit },
+      })
+    );
+  // Read beside the run, which makes up for the second page a short first one
+  // may need. A failure surfaces where the page is awaited.
+  let nextPage = readEvents(
+    undefined,
+    untilRead ? FIRST_PAGE_EVENTS : PAGE_EVENTS
+  );
+  nextPage.catch(() => {});
   const run = await read('input', () =>
     world.runs.get(runId, { resolveData: 'all' })
   );
   await ingest(run.input, stateSourceId('run-input'));
-  let cursor: string | undefined;
   const seen = new Set<string>();
   for (let page = 0; page < MAX_PAGES; page++) {
-    const events = await read('events', () =>
-      world.events.list({
-        runId,
-        resolveData: 'skip-step-inputs',
-        pagination: { cursor, sortOrder: 'asc', limit: 1000 },
-      })
-    );
+    const events = await nextPage;
     context.stats.recoveryFetches++;
     // Versions build on earlier ones, so ingest in log order.
     for (const event of events.data) {
@@ -120,7 +137,7 @@ export async function recoverStateContext(
       else if (event.eventType === 'step_completed')
         await ingest(event.eventData?.result);
     }
-    if (!events.hasMore) {
+    if (!events.hasMore || (untilRead && !context.needsRecovery(input))) {
       context.stats.recoveryMs = Date.now() - startedAt;
       runtimeLogger.debug('Rebuilt frozen state from the run log', {
         workflowRunId: runId,
@@ -135,7 +152,7 @@ export async function recoverStateContext(
         'The run log cursor did not advance while rebuilding frozen state'
       );
     seen.add(events.cursor);
-    cursor = events.cursor;
+    nextPage = readEvents(events.cursor, PAGE_EVENTS);
   }
   throw fatal('the run log has more than 1000 pages');
 }
