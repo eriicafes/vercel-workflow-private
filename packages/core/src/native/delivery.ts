@@ -601,6 +601,9 @@ export async function runNativeDelivery(
       // The core hands frozen values over with their identity, which
       // FrozenIdentities keeps as JavaScript object identity.
       frozenIdentity: true,
+      // A core that supports it leaves the run's state records to the host's
+      // StateContext instead, and says so where it hands a value over.
+      stateRecords: true,
       awaitsRuns: true,
       ...(checkpoints && { quickjs: checkpoints.settings() }),
       ...(runId !== undefined && rememberedRun(world, runId)),
@@ -851,7 +854,8 @@ class Delivery {
                 }))
               );
               break;
-            case 'startStep':
+            case 'startStep': {
+              const replayState = this.workflow?.state;
               void runStep(
                 action,
                 this.world,
@@ -861,12 +865,13 @@ class Delivery {
                 this.inline,
                 this.messageCreatedAt,
                 (outcome, code) => this.stepDone(action.stepId, outcome, code),
-                (input, key) => this.stepState(action, input, key)
+                (input, key) => this.stepState(action, replayState, input, key)
               ).catch((error) => {
                 this.broken ??= { error };
                 this.signal?.();
               });
               break;
+            }
             case 'timer': {
               // A timer past setTimeout's longest delay is armed again until
               // its time: the core takes a fired timer as its time reached.
@@ -959,15 +964,18 @@ class Delivery {
   private readonly inFlight = new Set<Promise<unknown>>();
 
   /**
-   * The state an inline step's input of a sandboxed run refers to: the
-   * guest's, or, when a restored one lacks it, what the run's log holds.
+   * The state an inline step's input refers to: that of the replay that wrote
+   * it, or, for a sandboxed run, the guest's. A restored guest may lack it, and
+   * a retry reads what the run's log holds.
    */
   private stepState(
     invocation: any,
+    replayState: StateContext | undefined,
     input: Uint8Array,
     key: PayloadKey | undefined
   ): StateContext | undefined | Promise<StateContext | undefined> {
     if (invocation.attempt !== 1) return undefined;
+    if (replayState) return replayState;
     return this.sandboxed?.stateFor(input, async () => {
       // An outcome written ahead must be in the log before it is read.
       while (this.inFlight.size > 0) {
@@ -1387,7 +1395,9 @@ async function attemptStep(
 ): Promise<any> {
   const { run, stepId, stepName } = invocation;
   const fn = getStepFunction(stepName) ?? builtinStep(stepName);
-  const identities = new FrozenIdentities();
+  const identities = invocation.stateRecords
+    ? undefined
+    : new FrozenIdentities();
   // Writes the step's body makes that must land before its outcome, such as
   // the `hook_received` of an abort() in the step (see `serialization.ts`).
   const preCompletionOps: Promise<void>[] = [];
@@ -1424,12 +1434,12 @@ async function attemptStep(
           : undefined))
       : undefined;
     const input = await hydrateStepArguments(
-      identities.prepare(invocation.input),
+      identities?.prepare(invocation.input) ?? invocation.input,
       run.runId,
       undefined,
       ops,
       globalThis,
-      identities.revivers,
+      identities?.revivers ?? {},
       run.deploymentId,
       streamStates,
       runReadyBarrier,
@@ -1513,7 +1523,7 @@ async function attemptStep(
       ops,
       true,
       state,
-      invocation.stateRecords ? {} : identities.reducers
+      identities?.reducers ?? {}
     );
     // As in the JavaScript orchestrator: the step's stream writes flush in the
     // background, which the step waits on for half a second, and the streams it
@@ -1550,7 +1560,7 @@ async function attemptStep(
     await settlePreCompletion();
     return {
       type: 'completed',
-      output: identities.mark(output as Uint8Array),
+      output: identities?.mark(output as Uint8Array) ?? output,
     };
   } catch (error: any) {
     // As in the JavaScript orchestrator: the delivery is retried, not the step

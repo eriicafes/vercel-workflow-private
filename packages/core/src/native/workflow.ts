@@ -44,6 +44,13 @@ import {
   LOCK_SLOT_BRAND,
 } from '../serialization/errors.js';
 import {
+  bindStateContext,
+  registerStateSource,
+  STATE_REFS_FIELD,
+  StateContext,
+  stateSourceId,
+} from '../serialization/state-refs.js';
+import {
   dehydrateStepError,
   dehydrateWorkflowReturnValue,
   getWorkflowReducers,
@@ -214,7 +221,9 @@ export class HeldWorkflow {
   /** The lock slots workflow code holds, by lock call, for the lease rule. */
   private readonly leases = new Map<string, HeldLease>();
   /** The identity of the frozen values the core handed this execution. */
-  private readonly identities = new FrozenIdentities();
+  private readonly identities: FrozenIdentities | undefined;
+  /** The run's state versions, when the core leaves their records to the host. */
+  readonly state: StateContext | undefined;
   private reducers: Record<string, any> = {};
 
   /** The workflow's source, which its failures' stacks are mapped to. */
@@ -227,9 +236,16 @@ export class HeldWorkflow {
     private readonly send: (command: any) => any,
     private readonly pure: (call: any) => any,
     private readonly specVersion: number | undefined,
-    at: number
+    at: number,
+    stateRecords: boolean
   ) {
     this.now = at;
+    if (stateRecords) {
+      this.state = new StateContext();
+      bindStateContext(global, this.state);
+    } else {
+      this.identities = new FrozenIdentities();
+    }
   }
 
   static async start(
@@ -256,7 +272,8 @@ export class HeldWorkflow {
       send,
       pure,
       specVersion,
-      +job.at
+      +job.at,
+      job.stateRecords === true
     );
     workflow.install();
     workflow.workflowCode = workflowCode;
@@ -288,6 +305,8 @@ export class HeldWorkflow {
       undefined,
       g
     );
+    // Later state changes may refer to the input's strings.
+    registerStateSource(g, stateSourceId('run-input'), args);
     let body: Promise<unknown>;
     try {
       body = Promise.resolve(fn(...args));
@@ -322,25 +341,24 @@ export class HeldWorkflow {
    * input.
    */
   private encode(value: unknown): Uint8Array {
-    return this.identities.mark(
-      devl(
-        devalueCodec.serialize(value, 'step', {
-          global: this.global,
-          stateInput: true,
-          extraReducers: this.reducers,
-        } as any)
-      )
+    const written = devl(
+      devalueCodec.serialize(value, 'step', {
+        global: this.global,
+        stateInput: true,
+        extraReducers: this.reducers,
+      } as any)
     );
+    return this.identities?.mark(written) ?? written;
   }
 
   /** Hydrates a value the core handed over, as a step's return value. */
   private decode(value: Uint8Array): Promise<unknown> {
     return hydrateStepReturnValue(
-      this.identities.prepare(value),
+      this.identities?.prepare(value) ?? value,
       this.run.runId,
       undefined,
       this.global,
-      this.identities.revivers
+      this.identities?.revivers ?? {}
     );
   }
 
@@ -420,7 +438,7 @@ export class HeldWorkflow {
     g[WORKFLOW_LOCK] = (key: string, options?: LockOptions) =>
       this.lock(key, options);
     installSandboxGlobals(g, useStep as ReturnType<typeof createUseStep>);
-    this.reducers = { ...stepInputReducers(g), ...this.identities.reducers };
+    this.reducers = { ...stepInputReducers(g), ...this.identities?.reducers };
   }
 
   private useStep(
@@ -456,6 +474,7 @@ export class HeldWorkflow {
           this !== g
             ? this
             : undefined,
+        ...(held.state && { [STATE_REFS_FIELD]: 1 }),
       };
       let input: Uint8Array;
       let inputError: Uint8Array | undefined;
@@ -824,7 +843,14 @@ export class HeldWorkflow {
         const state = this.hook(job.hookId);
         let outcome: HookState['payloads'][number];
         try {
-          outcome = { ok: true, value: await this.decode(job.payload) };
+          const value = await this.decode(job.payload);
+          // Later state changes may refer to this payload's strings.
+          registerStateSource(
+            this.global,
+            stateSourceId({ eventType: 'hook_received', eventId: job.eventId }),
+            value
+          );
+          outcome = { ok: true, value };
         } catch (error) {
           outcome = { ok: false, error };
         }
