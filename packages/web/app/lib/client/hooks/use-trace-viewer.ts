@@ -12,6 +12,15 @@ const LOAD_MORE_PAGE_SIZE = 100;
 const LIVE_UPDATE_INTERVAL_MS = 5000;
 const AUTO_LOAD_MAX_EVENTS = 500;
 
+/** Whether an event ends its run, so that the log is complete up to it. */
+function isRunEnd({ eventType }: Event): boolean {
+  return (
+    eventType === 'run_completed' ||
+    eventType === 'run_failed' ||
+    eventType === 'run_cancelled'
+  );
+}
+
 /**
  * Returns (and keeps up-to-date) the Run and Events for a workflow run.
  * The trace viewer builds spans entirely from events — Steps and Hooks
@@ -49,16 +58,41 @@ export function useWorkflowTraceViewerData(
     setLoading(true);
     setError(null);
 
-    const [runResult, eventsResult] = await Promise.all([
-      unwrapServerActionResult(fetchRun(env, runId, 'none')),
+    const readEvents = (cursor?: string) =>
       unwrapServerActionResult(
         fetchEvents(env, runId, {
+          cursor,
           sortOrder: 'asc',
           limit: INITIAL_PAGE_SIZE,
           withData: false,
         })
-      ),
+      );
+    let [runResult, eventsResult] = await Promise.all([
+      unwrapServerActionResult(fetchRun(env, runId, 'none')),
+      readEvents(),
     ]);
+
+    // The run may have completed after its events were read. Nothing reads the
+    // log of a completed run again, so read the events in between now.
+    if (
+      runResult.result?.completedAt &&
+      eventsResult.result?.hasMore === false &&
+      !eventsResult.result.data.some(isRunEnd)
+    ) {
+      const { data: firstEvents, cursor } = eventsResult.result;
+      const rest = await readEvents(cursor);
+      if (rest.error) {
+        setError(rest.error);
+      } else {
+        eventsResult = {
+          error: null,
+          result: {
+            ...rest.result,
+            data: [...firstEvents, ...rest.result.data],
+          },
+        };
+      }
+    }
 
     if (runResult.error) {
       setError(runResult.error);
