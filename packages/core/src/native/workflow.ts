@@ -106,6 +106,7 @@ import {
   installSandboxGlobals,
 } from '../workflow.js';
 import { FrozenIdentities } from './frozen.js';
+import { RunRandom } from './random.js';
 
 const DEVL = new TextEncoder().encode('devl');
 
@@ -217,6 +218,9 @@ export class HeldWorkflow {
   private readonly identities = new FrozenIdentities();
   private reducers: Record<string, any> = {};
 
+  /** The workflow's `Math.random`, which the core catches up on. */
+  private random: RunRandom | undefined;
+
   /** The workflow's source, which its failures' stacks are mapped to. */
   private workflowCode = '';
 
@@ -309,6 +313,7 @@ export class HeldWorkflow {
 
   private command(command: any): any {
     if (this.diverged) throw new Diverged('replay diverged');
+    this.random?.settle();
     const reply = this.send(command);
     if (reply.type === 'diverged') {
       this.diverged = true;
@@ -366,7 +371,12 @@ export class HeldWorkflow {
     const g = this.global;
     const run = this.run;
     // The run's seeded stream: the core interleaves it with the run's IDs.
-    g.Math.random = () => this.command({ type: 'random', count: 1 }).values[0];
+    const random = new RunRandom(g.Math.random, this.send);
+    this.random = random;
+    g.Math.random = () => {
+      if (this.diverged) throw new Diverged('replay diverged');
+      return random.next();
+    };
     g[STABLE_ULID] = () => this.command({ type: 'ulid' }).ulid;
     // crypto's randomness comes from the run's seed too, drawn by the core.
     const crypto = g.crypto;
